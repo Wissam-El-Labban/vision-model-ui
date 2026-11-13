@@ -396,6 +396,20 @@ def generate_title(url, model, first_user, first_assistant):
 # and `_dedupe_sentences` in `enhance_prompt`.
 _ONCE = ("At most about 180 words. Say each thing once, and never repeat a sentence "
          "or a list.")
+
+# Every reference is rescaled to ~1 MP on its own (`_scale_node` in flux_client), so a
+# tight headshot and a full-body shot arrive at the same size. The model has no cue for
+# how big each person is relative to the others, and it tends to keep each one at the
+# scale of its own reference: one giant head beside a small full figure, eye lines
+# that don't line up. Neither the references nor the LoRAs can fix that, so the
+# prompt has to state the relative scale explicitly.
+_SCALE_BRIEF = (
+    "Put everyone at true real-world scale relative to each other: people standing "
+    "side by side at the same distance are the same size in frame, with their heads "
+    "at about the same height and their eyes on the same line, unless the user gave "
+    "a height difference. Say this explicitly, and ignore how closely each "
+    "reference photo is cropped."
+)
 _ENHANCE_SYSTEM = {
     "create": (
         "You are a prompt engineer for the FLUX.2 image model. It is conditioned by a "
@@ -448,6 +462,7 @@ _ENHANCE_SYSTEM = {
         "falling on everyone the same way, natural shadows where they touch the "
         "ground, and one shared perspective, focus and colour grade. Natural skin "
         "texture, not a smooth render.\n"
+        f"{_SCALE_BRIEF}\n"
         "Keep every concrete detail the user gave; invent only what they left open.\n"
         f"{_ONCE}\n"
         "Return the prompt only: no preamble, no quotes, no commentary."
@@ -541,7 +556,7 @@ _EDIT_ADD_BRIEF = (
     "newcomer by a short description and say exactly where they go. Say they are "
     "relit to match the scene (same light direction and colour), cast a natural "
     "contact shadow, and match its perspective, focus and colour grade, so they don't "
-    "look pasted on. For these edits up to about 100 words is fine."
+    "look pasted on. " + _SCALE_BRIEF + " For these edits up to about 100 words is fine."
 )
 
 
