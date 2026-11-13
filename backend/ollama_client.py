@@ -389,6 +389,13 @@ def generate_title(url, model, first_user, first_assistant):
 # and are split by mode because an edit is not a description: rewriting "make the
 # jacket red" into a scene paragraph turns an edit into a regeneration, which is the
 # one way an enhancer can make things actively worse.
+#
+# The paragraph briefs end on a length limit and a "say it once" rule. Small vision
+# models given a checklist (lighting, shadows, perspective, grain, ...) can cycle
+# through it again and again until the token limit. See also the repetition settings
+# and `_dedupe_sentences` in `enhance_prompt`.
+_ONCE = ("At most about 180 words. Say each thing once, and never repeat a sentence "
+         "or a list.")
 _ENHANCE_SYSTEM = {
     "create": (
         "You are a prompt engineer for the FLUX.2 image model. It is conditioned by a "
@@ -402,55 +409,47 @@ _ENHANCE_SYSTEM = {
         "rather than inventing new ones.\n"
         "Keep every concrete detail the user specified. Invent only what they left "
         "open.\n"
+        f"{_ONCE}\n"
         "Return the prompt only: no preamble, no quotes, no commentary."
     ),
+    # Change-first and short on purpose. An edit model already has the source as a
+    # reference latent, so it keeps what the prompt doesn't mention. A rewrite that
+    # lists everything to keep (background, pose, lighting, face, ...) buries the
+    # change, and the model returns the source unchanged. One closing clause is enough.
     "edit": (
         "You are a prompt engineer for the FLUX.2 image editing model.\n"
         "The user gives an INSTRUCTION describing a change to the attached image. "
         "Rewrite it as a clearer, more specific instruction. It must REMAIN an "
         "instruction in the imperative. Never turn it into a description of a scene.\n"
-        "Use the attached image to name exactly what to change and where it is.\n"
-        "State explicitly what must stay unchanged: background, other subjects, pose, "
-        "lighting, framing.\n"
-        "If the image shows people, say that their face, identity and natural skin "
-        "texture must stay unchanged.\n"
-        "When the instruction brings a person or object INTO the image (usually from "
-        "an extra reference photo), that is ADDING, not replacing: everyone already in "
-        "the scene stays, and the newcomers join them. Only say replace or swap if "
-        "the user said so. Name each newcomer by a short description and say exactly "
-        "where they go.\n"
-        "For anything added, the scene's lighting stays unchanged but the newcomer "
-        "must be relit to match it, or it looks pasted on like a sticker. Say so "
-        "explicitly: the scene's light falls on them from the same direction and with "
-        "the same colour, they cast a natural shadow and contact shadow onto the "
-        "ground or furniture they touch, they match the scene's perspective, camera "
-        "angle, focus and depth of field, and they share its grain and colour grade.\n"
+        "Lead with the change. Use the attached image to name exactly what to change "
+        "and where it is, then say decisively what it should look like afterwards "
+        "(colour, material, shape, position). Make the change clearly visible, not "
+        "subtle.\n"
+        "End with one short clause such as 'keep everything else as it is'. Do not "
+        "list the unchanged things one by one: a long list of what to keep makes the "
+        "editing model return the image unchanged. If the change is not about a "
+        "person in the image, add that their face and identity stay the same.\n"
         "Do not add camera, lens or style language unless the user asked to change "
         "those.\n"
+        "One to three sentences, at most about 60 words.\n"
         "Return the instruction only: no preamble, no quotes, no commentary."
     ),
     "compose": (
-        "You are a prompt engineer for the FLUX.2 image model. It is conditioned by a "
-        "large language model and follows long, natural prose. Never write "
-        "comma-separated tag lists — they degrade this model.\n"
-        "Several reference images are attached. The user wants a new image that "
-        "combines them. Describe the finished image as a single vivid paragraph.\n"
-        "Identify each reference's subject explicitly and say what it contributes, so "
-        "the model knows which is which and reproduces each faithfully rather than "
-        "blending them into someone new.\n"
-        "Every person in every reference appears as their own separate person. Never "
-        "merge two people into one, never drop anyone, and never have one replace "
-        "another unless the user said so.\n"
-        "This image is generated from scratch, so describe it as one real photograph: "
-        "camera and lens, lighting, composition and mood, with natural skin texture "
-        "and fine detail rather than a smooth render.\n"
-        "Make everyone belong to the same photograph, or they look pasted on like "
-        "stickers: one light source falling on every subject from the same direction "
-        "and with the same colour, natural shadows and contact shadows where they "
-        "touch the ground or furniture, one consistent perspective, focus and depth "
-        "of field, and one shared grain and colour grade.\n"
-        "Keep every concrete detail the user specified. Invent only what they left "
-        "open.\n"
+        "You are a prompt engineer for the FLUX.2 image model. It follows long, "
+        "natural prose; never write comma-separated tag lists.\n"
+        "Several reference images are attached. Write ONE paragraph describing the "
+        "finished photograph that combines them.\n"
+        "Name each reference's subject with a short, specific description (appearance, "
+        "clothing, distinguishing features) and say where they are and what they are "
+        "doing.\n"
+        "Every person in every reference appears as their own separate person: never "
+        "merge, drop or replace anyone unless the user said so.\n"
+        "Describe it as one real photograph: one camera and lens, one light source "
+        "falling on everyone the same way, natural shadows where they touch the "
+        "ground, and one shared perspective, focus and colour grade. Natural skin "
+        "texture, not a smooth render.\n"
+        "Keep every concrete detail the user gave; invent only what they left open.\n"
+        f"{_ONCE}\n"
         "Return the prompt only: no preamble, no quotes, no commentary."
     ),
     "control": (
@@ -471,6 +470,7 @@ _ENHANCE_SYSTEM = {
         "the control image itself.\n"
         "Keep every concrete detail the user specified. Invent only what they left "
         "open.\n"
+        f"{_ONCE}\n"
         "Return the prompt only: no preamble, no quotes, no commentary."
     ),
     "animate": (
@@ -532,6 +532,18 @@ _EDIT_REFS_NOTE = (
     "everyone already in image 1 and add the newcomers alongside them."
 )
 
+# Only for edits that bring something in from a reference. Kept out of the base edit
+# brief: on a plain one-image edit it was all keep-this, keep-that language, and that
+# turned "make the jacket red" into an instruction to change nothing.
+_EDIT_ADD_BRIEF = (
+    "\nBringing a person or object INTO the image is ADDING, not replacing: everyone "
+    "already there stays. Only say replace or swap if the user said so. Name each "
+    "newcomer by a short description and say exactly where they go. Say they are "
+    "relit to match the scene (same light direction and colour), cast a natural "
+    "contact shadow, and match its perspective, focus and colour grade, so they don't "
+    "look pasted on. For these edits up to about 100 words is fine."
+)
+
 
 def _subject_note(subjects: int, contact: bool) -> str:
     if subjects < 2:
@@ -550,20 +562,69 @@ def enhance_system(template: str) -> str:
     enhancer gets — and there should be exactly one copy of it, or the two paths
     drift and the same request produces differently-styled prompts depending on
     which tab it went through.
+
+    The agent decides for itself whether an edit draws on references, so its edit
+    brief carries the add-not-replace guidance as a conditional section. The
+    standalone enhancer appends it only when references are actually attached.
     """
+    if template == "edit":
+        return (_ENHANCE_SYSTEM["edit"]
+                + "\nIf the edit draws on extra reference images:" + _EDIT_ADD_BRIEF)
     return _ENHANCE_SYSTEM[template]
 
 
+# Output budget for one rewrite. A 180-word prompt is ~250 tokens, so this only
+# bites when the model has started looping. With thinking on, Ollama counts the
+# reasoning toward `num_predict` too, so that case gets far more room.
+ENHANCE_MAX_TOKENS = 450
+ENHANCE_MAX_TOKENS_THINK = 2048
+
 _PREAMBLE = re.compile(r"^\s*(here'?s|here is|sure[,!]?|prompt:)[^\n]*:\s*", re.I)
+# A sentence end is punctuation followed by whitespace (so "f/1.8" stays whole), or a
+# line break.
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
 
 
-def _clean_prompt(text: str) -> str:
-    """Strip the wrapping a chat model adds despite being told not to."""
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def _dedupe_sentences(text: str) -> str:
+    """Cut a looping rewrite off where the loop starts.
+
+    A model that repeats itself goes back to a sentence it already wrote and carries
+    on from there, so nothing new comes after the first exact repeat. Cut there
+    rather than just dropping duplicates, which would leave fragments of the loop
+    behind.
+    """
+    seen, out = set(), []
+    for sentence in _SENTENCE_END.split(text):
+        key = _norm(sentence)
+        if not key:
+            continue
+        if key in seen:
+            # Only a loop gets rewritten; a clean reply keeps its own layout.
+            return " ".join(out)
+        seen.add(key)
+        out.append(sentence.strip())
+    return text
+
+
+def _trim_to_sentence(text: str) -> str:
+    """Drop the unfinished last sentence of a reply that hit the token limit."""
+    end = max(text.rfind("."), text.rfind("!"), text.rfind("?"))
+    return text[:end + 1] if end > 0 else text
+
+
+def _clean_prompt(text: str, truncated: bool = False) -> str:
+    """Strip the wrapping a chat model adds despite being told not to, and any loop."""
     t = (text or "").strip()
     t = _PREAMBLE.sub("", t).strip()
     if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'":
         t = t[1:-1].strip()
-    return t
+    if truncated:
+        t = _trim_to_sentence(t)
+    return _dedupe_sentences(t)
 
 
 def enhance_prompt(url, model, prompt, mode, images_b64=(), subjects=1, contact=False,
@@ -597,8 +658,8 @@ def enhance_prompt(url, model, prompt, mode, images_b64=(), subjects=1, contact=
     elif template == "edit" and len(images_b64) > 1:
         n = len(images_b64)
         refs = "Image 2 is a reference:" if n == 2 else f"Images 2 to {n} are references:"
-        system += _EDIT_REFS_NOTE.format(refs=refs)
-    content =f"{reference}\n\nPrompt to rewrite:\n{prompt}" if reference else prompt
+        system += _EDIT_ADD_BRIEF + _EDIT_REFS_NOTE.format(refs=refs)
+    content = f"{reference}\n\nPrompt to rewrite:\n{prompt}" if reference else prompt
     user = {"role": "user", "content": content}
     if images_b64:
         user["images"] = list(images_b64)
@@ -609,17 +670,27 @@ def enhance_prompt(url, model, prompt, mode, images_b64=(), subjects=1, contact=
         "stream": False,
         "think": bool(think),
         "keep_alive": KEEP_ALIVE,
-        "options": {"num_ctx": context_size_for(messages)},
+        # Set explicitly: some models' modelfiles turn the repeat penalty off, and
+        # with no output cap a looping rewrite runs until the context is full.
+        "options": {
+            "num_ctx": context_size_for(messages),
+            "num_predict": ENHANCE_MAX_TOKENS_THINK if think else ENHANCE_MAX_TOKENS,
+            "repeat_penalty": 1.15,
+            "repeat_last_n": 256,
+        },
     }
     try:
         with using(model):
             response = requests.post(f"{url}/api/chat", json=payload, timeout=CHAT_TIMEOUT)
         if response.status_code != 200:
             return "", ""
-        message = response.json().get("message") or {}
+        body = response.json()
+        message = body.get("message") or {}
     except (requests.RequestException, ValueError):
         return "", ""
-    return _clean_prompt(message.get("content") or ""), (message.get("thinking") or "").strip()
+    truncated = body.get("done_reason") == "length"
+    return (_clean_prompt(message.get("content") or "", truncated),
+            (message.get("thinking") or "").strip())
 
 
 # --------------------------------------------------------------------------- #
