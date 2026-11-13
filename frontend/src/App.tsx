@@ -43,7 +43,7 @@ import {
   type TurnHandlers,
   type Usage,
 } from "./api";
-import { fileToDataUrl, flipDataUrl, resizeDataUrl, rotateDataUrl } from "./fileUtils";
+import { fileToDataUrl, flipDataUrl, isImageFile, resizeDataUrl, rotateDataUrl } from "./fileUtils";
 import {
   agentModels,
   guidanceFor,
@@ -424,14 +424,24 @@ export default function App() {
     }
   }, []);
 
+  /** Each file as a displayable data URL, in order. HEIC and other formats the
+   *  browser can't show are converted by the backend; one that can't be read at
+   *  all is dropped and named in the error banner instead of attaching broken. */
+  async function readImages(list: File[]): Promise<string[]> {
+    const results = await Promise.allSettled(list.map((f) => fileToDataUrl(f)));
+    const failed = results.flatMap((r, i) => (r.status === "rejected" ? [list[i].name] : []));
+    if (failed.length) setError(`Couldn't read image${failed.length > 1 ? "s" : ""}: ${failed.join(", ")}`);
+    return results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  }
+
   async function addPinned(files: FileList | File[]) {
     const docFiles = Array.from(files).filter(isDocFile);
     if (docFiles.length) docs.add(docFiles);
-    const list = Array.from(files).filter((f) => f.type.startsWith("image/"));
+    const list = Array.from(files).filter(isImageFile);
     // Keep the original bytes. The backend caps and resamples once, with a better
     // filter, and hands each consumer the size it wants (`forOllama` below for the
     // vision model, full-res for FLUX) — so nothing degrades what we store.
-    const urls = await Promise.all(list.map((f) => fileToDataUrl(f)));
+    const urls = await readImages(list);
     setPinnedImages((prev) => [...prev, ...urls]);
   }
   function removePinned(i: number) {
@@ -1648,10 +1658,10 @@ export default function App() {
       setDocsOpen(true);
       docs.add(docFiles);
     }
-    const list = Array.from(files).filter((f) => f.type.startsWith("image/"));
+    const list = Array.from(files).filter(isImageFile);
     if (list.length === 0) return;
     // Original bytes — these are FLUX's reference images. See `addPinned`.
-    const urls = await Promise.all(list.map((f) => fileToDataUrl(f)));
+    const urls = await readImages(list);
     setComposerImages((prev) => [...prev, ...urls]);
   }
   function removeComposerImage(i: number) {
@@ -1663,9 +1673,9 @@ export default function App() {
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const files = Array.from(e.clipboardData?.items ?? [])
-        .filter((it) => it.kind === "file" && it.type.startsWith("image/"))
+        .filter((it) => it.kind === "file")
         .map((it) => it.getAsFile())
-        .filter((f): f is File => !!f);
+        .filter((f): f is File => !!f && isImageFile(f));
       if (files.length) {
         e.preventDefault();
         if (pasteToPinnedRef.current) addPinned(files);

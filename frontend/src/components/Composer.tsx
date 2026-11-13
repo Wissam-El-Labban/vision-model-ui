@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { fileToDataUrl } from "../fileUtils";
+import { fileToDataUrl, IMAGE_ACCEPT } from "../fileUtils";
 import PromptEnhancer from "./PromptEnhancer";
 import { guidanceFor, resolveFlux, roleFor, stepsFor } from "../flux";
 import type {
@@ -813,7 +813,7 @@ export default function Composer({
               ) : (
                 <input
                   type="file"
-                  accept="image/*"
+                  accept={IMAGE_ACCEPT}
                   onChange={async (e) => {
                     // Store the original: the backend caps and downscales once,
                     // with a better filter, and hands each consumer its own copy.

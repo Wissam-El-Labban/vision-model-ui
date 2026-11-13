@@ -8,6 +8,9 @@ pydantic>=2.0.0
 # own torch (see run.sh). The backend deliberately holds no torch/diffusers: it
 # only reads and encodes image bytes, and drives ComfyUI over HTTP + websocket.
 pillow>=10.0.0
+# HEIC/HEIF (iPhone photos) — browsers other than Safari can't display them, so
+# /api/images/convert re-encodes them to PNG on attach.
+pillow-heif>=0.18
 
 # --- Documents (RAG) ---
 # Vectors are scored with numpy (exact search, one small index per document — see

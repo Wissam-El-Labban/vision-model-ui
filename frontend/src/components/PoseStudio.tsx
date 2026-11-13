@@ -48,7 +48,7 @@ import {
 import { aimBone, dragPlanePoint, solveTwoBoneIK } from "../pose/ik";
 import { makeDepthMaterial, renderDepth, renderPose } from "../pose/render";
 import { GROUND_REACH, PRESETS, presetRotations } from "../pose/presets";
-import { fileToDataUrl } from "../fileUtils";
+import { fileToDataUrl, IMAGE_ACCEPT } from "../fileUtils";
 import type { ControlKind } from "../types";
 
 interface Frame {
@@ -1225,7 +1225,7 @@ export default function PoseStudio({ onClose, onUse, sceneImage }: Props) {
             <div className="studio-row">
               <label className="btn small studio-file">
                 {backdrop ? "Replace…" : "Load image…"}
-                <input type="file" accept="image/*" onChange={(e) => loadBackdrop(e.target.files)} />
+                <input type="file" accept={IMAGE_ACCEPT} onChange={(e) => loadBackdrop(e.target.files)} />
               </label>
               {sceneImage && sceneImage !== backdrop && (
                 <button

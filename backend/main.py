@@ -1711,6 +1711,42 @@ def upload_images(req: ImagesRequest):
     return {"hashes": [db.save_image(it.full, it.thumb) for it in req.items]}
 
 
+@app.post("/api/images/convert")
+def convert_image(file: UploadFile = File(...)):
+    """Re-encode an image the browser can't display (e.g. HEIC/HEIF from an iPhone)
+    to PNG, returned as a data URL the page can show and send like any other.
+
+    EXIF orientation is applied here, since the page treats the result as already
+    upright, and the result is capped at the store's MAX_STORE_DIM — the store would
+    downscale it to that anyway, so a full 12 MP PNG would only waste the round trip.
+    """
+    import io
+
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    try:
+        from pillow_heif import register_heif_opener
+        register_heif_opener()
+    except ImportError:
+        pass  # Pillow alone still covers the other formats it knows
+
+    data = file.file.read(80 * 1024 * 1024 + 1)
+    if len(data) > 80 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Image is too large (over 80 MB).")
+    name = file.filename or "image"
+    try:
+        img = Image.open(io.BytesIO(data))
+        img = ImageOps.exif_transpose(img)
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+        img.thumbnail((images.MAX_STORE_DIM, images.MAX_STORE_DIM), Image.LANCZOS)
+        out = io.BytesIO()
+        img.save(out, format="PNG")
+    except (UnidentifiedImageError, OSError, ValueError) as e:
+        raise HTTPException(status_code=415, detail=f"{name}: couldn't read this image ({e}).")
+    return {"data_url": "data:image/png;base64," + base64.b64encode(out.getvalue()).decode()}
+
+
 @app.get("/api/chats")
 def get_chats():
     return {"chats": db.list_chats()}

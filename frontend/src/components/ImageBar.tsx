@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { IMAGE_ACCEPT } from "../fileUtils";
 
 interface Props {
   images: string[];
@@ -143,7 +144,7 @@ export default function ImageBar({ images, onAdd, onRemove, onRotate, onFlip, on
       <input
         ref={fileRef}
         type="file"
-        accept="image/*"
+        accept={IMAGE_ACCEPT}
         multiple
         hidden
         onChange={(e) => {

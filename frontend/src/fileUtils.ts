@@ -1,11 +1,53 @@
-/** Read a File into a data-URL string (data:image/...;base64,...). */
-export function fileToDataUrl(file: File): Promise<string> {
+/** Image extensions accepted even when the browser reports no MIME type for them —
+ *  Chrome/Firefox on Linux and Windows often hand HEIC files over with `type: ""`. */
+const IMAGE_EXTS = new Set(["heic", "heif", "webp", "avif", "png", "jpg", "jpeg", "gif", "bmp"]);
+
+/** The `accept` value for image file pickers: `image/*` alone hides HEIC on
+ *  systems that don't map the extension to a MIME type. */
+export const IMAGE_ACCEPT = "image/*,.heic,.heif,.webp,.avif";
+
+/** Whether a dropped/picked/pasted file should be treated as an image. */
+export function isImageFile(f: File): boolean {
+  if (f.type.startsWith("image/")) return true;
+  const ext = f.name.split(".").pop()?.toLowerCase() ?? "";
+  return !f.type && IMAGE_EXTS.has(ext);
+}
+
+function readDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result as string);
     reader.onerror = reject;
     reader.readAsDataURL(file);
   });
+}
+
+/** Whether this browser can actually decode the image (HEIC fails outside Safari). */
+function canDisplay(dataUrl: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img.naturalWidth > 0);
+    img.onerror = () => resolve(false);
+    img.src = dataUrl;
+  });
+}
+
+/** Read a File into a data-URL string (data:image/...;base64,...).
+ *
+ *  The original bytes are kept whenever the browser can show them. When it can't
+ *  — HEIC/HEIF from an iPhone, mostly — the file goes to the backend once to be
+ *  re-encoded as PNG, so everything downstream only ever sees a format it knows. */
+export async function fileToDataUrl(file: File): Promise<string> {
+  const url = await readDataUrl(file);
+  if (await canDisplay(url)) return url;
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch("/api/images/convert", { method: "POST", body: form });
+  if (!res.ok) {
+    const detail = await res.json().then((j) => j.detail).catch(() => res.statusText);
+    throw new Error(detail || `Couldn't read ${file.name}`);
+  }
+  return (await res.json()).data_url as string;
 }
 
 /** Normalize a data-URL image to a standard JPEG, downscaling so its longest
