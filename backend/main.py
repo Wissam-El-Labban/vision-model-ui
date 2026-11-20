@@ -708,7 +708,9 @@ def flux_delete(name: str):
 # --------------------------------------------------------------------------- #
 @app.get("/api/flux/text-encoders")
 def flux_text_encoders():
-    return {"encoders": fx.list_text_encoders(), "selected": fx.selected_text_encoders()}
+    return {"encoders": fx.list_text_encoders(), "selected": fx.selected_text_encoders(),
+            # Downloaded models' encoder slots, beside the catalog bundles'.
+            "custom": fx.custom_text_encoder_targets()}
 
 
 class TextEncoderPullRequest(BaseModel):

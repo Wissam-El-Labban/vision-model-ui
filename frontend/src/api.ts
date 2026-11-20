@@ -523,9 +523,20 @@ export interface FluxTextEncoder {
   fits: string[];
 }
 
+/** A downloaded model's encoder slot. A FLUX.2 / Qwen finetune takes one encoder like
+ *  its base ("single"); a FLUX.1 one takes CLIP-L plus a swappable T5 ("t5"). */
+export interface FluxCustomEncoderTarget {
+  id: string; // "custom:<file>" — the key `selectTextEncoder` takes
+  name: string; // the model file
+  kind: "single" | "t5";
+  default: string;
+  selected: string;
+}
+
 export interface FluxTextEncoders {
   encoders: FluxTextEncoder[];
   selected: Record<string, string>; // bundle id -> the encoder it will load
+  custom: FluxCustomEncoderTarget[];
 }
 
 export async function getTextEncoders(): Promise<FluxTextEncoders> {

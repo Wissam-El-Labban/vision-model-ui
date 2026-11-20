@@ -715,6 +715,9 @@ export default function ImageModels({ models, onChanged }: Props) {
   const swappable = (cat?.bundles ?? []).filter(
     (b) => (b.family === "flux2" || b.family === "qwen") && b.installed
   );
+  // Downloaded models get a slot too: a FLUX.2 / Qwen finetune picks its encoder like
+  // its base does; a FLUX.1 one picks the T5 it reads beside CLIP-L.
+  const customEncoders = tes?.custom ?? [];
 
   return (
     <div className="section">
@@ -864,7 +867,8 @@ export default function ImageModels({ models, onChanged }: Props) {
               <div className="lbl">Custom models</div>
               <div className="muted small">
                 Download a FLUX or Qwen model from HuggingFace or CivitAI. It shows up in the
-                list below and in the model menu, next to the models above.
+                list below and in the model menu, next to the models above — and under Text
+                encoders and LoRA adapters further down, where you can hook those up to it.
               </div>
               <div className="row">
                 <select
@@ -990,7 +994,7 @@ export default function ImageModels({ models, onChanged }: Props) {
               {/* Text encoders. Separate from the model because they're separable: the
                   bundled one is a default, and swapping in a lighter quant of the same
                   architecture is the main way to fit a big model on a small card. */}
-              {swappable.length > 0 && (
+              {(swappable.length > 0 || customEncoders.length > 0) && (
                 <>
                   <label className="lbl">Text encoders</label>
                   {swappable.map((b) => (
@@ -1016,9 +1020,42 @@ export default function ImageModels({ models, onChanged }: Props) {
                       </select>
                     </div>
                   ))}
+                  {customEncoders.map((t) => {
+                    const fits = (tes?.encoders ?? []).filter((e) => e.fits.includes(t.id));
+                    // FLUX.1's default T5 lives in models/clip, outside the list the
+                    // encoders panel manages — so offer it explicitly.
+                    const hasDefault = fits.some((e) => e.name === t.default);
+                    return (
+                      <div key={t.id} className="row">
+                        <span className="muted small te-model" title={t.name}>
+                          {prettyName(t.name)}
+                          <span className="custom-badge custom-badge-inline">
+                            {t.kind === "t5" ? "custom · T5" : "custom"}
+                          </span>
+                        </span>
+                        <select
+                          value={t.selected}
+                          onChange={(e) =>
+                            pickTextEncoder(t.id, e.target.value === t.default ? "" : e.target.value)
+                          }
+                          disabled={busy !== null}
+                        >
+                          {!hasDefault && <option value={t.default}>{t.default} (default)</option>}
+                          {fits.map((e) => (
+                            <option key={e.name} value={e.name}>
+                              {e.name} ({e.size_gb} GB){e.name === t.default ? " (default)" : ""}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    );
+                  })}
                   <div className="muted small">
                     A model loads the encoder it was trained against, so each list holds only the
-                    encoders that fit that model. Another checkpoint of the same architecture works
+                    encoders that fit that model. A downloaded FLUX.1 model reads CLIP-L plus a T5 —
+                    add a lighter T5 (e.g.{" "}
+                    <code>comfyanonymous/flux_text_encoders:t5xxl_fp8_e4m3fn.safetensors</code>) below
+                    to pick it here. Another checkpoint of the same architecture works
                     too — a smaller quant, say.
                   </div>
                   {(tes?.encoders ?? []).map((e) => (
@@ -1108,7 +1145,12 @@ export default function ImageModels({ models, onChanged }: Props) {
                           title={`${m.label} — ${m.name}`}
                         >
                           <span className="lora-role">{m.roles.join("/")}</span>
-                          <span className="lora-label">{m.label}</span>
+                          <span className="lora-label">
+                            {m.bundle === null ? prettyName(m.label) : m.label}
+                          </span>
+                          {m.bundle === null && (
+                            <span className="custom-badge custom-badge-inline">custom</span>
+                          )}
                         </span>
                         {/* One block per attached adapter — several can stack on the
                             same transformer, each with its own independent weight. */}

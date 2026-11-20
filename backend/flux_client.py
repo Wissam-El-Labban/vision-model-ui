@@ -1131,7 +1131,7 @@ def _loaders(unet: str, control_scale: float | None = None) -> dict:
         return _with_lora(unet, g, control_scale)
     return _with_lora(unet, {
         "unet": _unet_node(unet),
-        "clip": _dual_clip_node(CLIP_L, T5, "flux"),
+        "clip": _dual_clip_node(CLIP_L, t5_for(unet), "flux"),
         "vae": {"class_type": "VAELoader", "inputs": {"vae_name": FLUX1_VAE}},
     }, control_scale)
 
@@ -4060,7 +4060,33 @@ def encoder_for(unet: str) -> str:
     if family in (cat.FAMILY_WAN, cat.FAMILY_FLUX3):
         b = cat.bundle_of_unet(unet)
         return b["clip"] if b else ""
-    return f"{CLIP_L} + {T5}"
+    if cat.is_checkpoint(unet):
+        return "built in"  # an all-in-one checkpoint carries its own encoders
+    return f"{CLIP_L} + {t5_for(unet)}"
+
+
+def custom_encoder_key(name: str) -> str:
+    """The settings key a downloaded model's encoder pick is stored under."""
+    return f"custom:{os.path.basename(name or '')}"
+
+
+def _encoder_file(name: str) -> Path | None:
+    """Where a text encoder file lives: ComfyUI reads both folders."""
+    for d in (cat.TE_DIR, cat.CLIP_DIR):
+        if (d / name).is_file():
+            return d / name
+    return None
+
+
+def t5_for(unet: str) -> str:
+    """The T5 a FLUX.1 model loads beside CLIP-L: the user's pick for a downloaded
+    model (a lighter fp8 or GGUF T5, say), else the shared fp16 one."""
+    if cat.custom_record(unet):
+        chosen = os.path.basename(
+            settings.text_encoders().get(custom_encoder_key(unet), ""))
+        if chosen and _encoder_file(chosen):
+            return chosen
+    return T5
 
 
 # --------------------------------------------------------------------------- #
@@ -4225,10 +4251,12 @@ def _unet_width(unet: str) -> int | None:
         shape = _gguf_tensor_shape(path, "double_blocks.0.img_attn.proj.weight")
         return int(shape[1]) if shape and len(shape) > 1 else None
     header = _safetensors_header(path) or {}
-    for key, dim in (("double_blocks.0.img_attn.proj.weight", 1), ("img_in.weight", 0)):
-        shape = (header.get(key) or {}).get("shape")
-        if shape and len(shape) > dim:
-            return int(shape[dim])
+    # An all-in-one checkpoint (or a ComfyUI-saved transformer) prefixes every tensor.
+    for prefix in ("", "model.diffusion_model.", "diffusion_model."):
+        for key, dim in (("double_blocks.0.img_attn.proj.weight", 1), ("img_in.weight", 0)):
+            shape = (header.get(prefix + key) or {}).get("shape")
+            if shape and len(shape) > dim:
+                return int(shape[dim])
     return None
 
 
@@ -4315,6 +4343,48 @@ def _fits(add_on: int | None, model: int | None) -> bool:
 _SWAPPABLE_ENCODER_FAMILIES = (cat.FAMILY_FLUX2, cat.FAMILY_QWEN)
 
 
+def _is_t5(name: str) -> bool | None:
+    """Whether a text encoder file is a T5 (what FLUX.1 reads beside CLIP-L). None if
+    the file can't be read — callers fail open on that, like `_fits`."""
+    path = _encoder_file(name)
+    if not path:
+        return None
+    if path.suffix.lower() == ".gguf":
+        meta = _gguf_metadata(path)
+        if not meta:
+            return None
+        return str(meta.get("general.architecture") or "").lower() in ("t5", "t5encoder")
+    header = _safetensors_header(path)
+    if header is None:
+        return None
+    return any(k.startswith(("encoder.block.", "encoder.embed_tokens.", "shared."))
+               for k in header)
+
+
+def _custom_encoder_targets() -> list[dict]:
+    """Downloaded models whose text encoder can be picked, one entry each.
+
+    A FLUX.2 or Qwen finetune takes one encoder, like its base (`kind: "single"`); its
+    default is the base's. A FLUX.1 one takes CLIP-L plus a T5, and the T5 is the half
+    worth swapping (`kind: "t5"`). An all-in-one checkpoint carries its own encoders
+    and isn't listed.
+    """
+    out = []
+    for name, rec in settings.custom_models().items():
+        if not cat.model_path(name).is_file() or rec.get("kind") == "checkpoint":
+            continue
+        fam = rec.get("family")
+        if fam in _SWAPPABLE_ENCODER_FAMILIES:
+            b = cat.bundle_of_unet(name)
+            if b and b.get("clip"):
+                out.append({"id": b["id"], "name": name, "kind": "single",
+                            "default": b["clip"], "selected": clip_for(b)})
+        elif fam == cat.FAMILY_FLUX1:
+            out.append({"id": custom_encoder_key(name), "name": name, "kind": "t5",
+                        "default": T5, "selected": t5_for(name)})
+    return out
+
+
 def list_text_encoders() -> list[dict]:
     """Every text encoder on disk, with the models each one is the default for and the
     ones it can actually serve.
@@ -4336,27 +4406,48 @@ def list_text_encoders() -> list[dict]:
             # the same number. [dev] reads a 5120-wide Mistral into a 6144-wide
             # transformer; [klein]'s 4096 matching on both sides is a coincidence.
             wanted[b["id"]] = _encoder_width(b["clip"])
+    targets = _custom_encoder_targets()
+    t5_ids = [t["id"] for t in targets if t["kind"] == "t5"]
+    for t in targets:
+        if t["kind"] == "single":
+            wanted[t["id"]] = _encoder_width(t["default"])
     out = []
     if cat.TE_DIR.is_dir():
         for p in sorted(cat.TE_DIR.iterdir()):
             if p.is_file() and p.suffix.lower() in (".safetensors", ".sft", ".gguf"):
                 width = _encoder_width(p.name)
+                t5 = _is_t5(p.name)
+                # A T5 has no `model.embed_tokens` and so reads as width None, which
+                # `_fits` takes for "fits anything" — so it's judged on being a T5
+                # instead, both ways round.
+                fits = [] if t5 else [bid for bid, want in wanted.items()
+                                      if _fits(width, want)]
                 out.append({
                     "name": p.name,
                     "size_gb": round(p.stat().st_size / 1e9, 2),
                     "default_for": defaults.get(p.name, []),
-                    "fits": [bid for bid, want in wanted.items() if _fits(width, want)],
+                    "fits": fits + (t5_ids if t5 is not False else []),
                 })
     return out
 
 
+def custom_text_encoder_targets() -> list[dict]:
+    """For the UI: each downloaded model's encoder slot (see `_custom_encoder_targets`)."""
+    return _custom_encoder_targets()
+
+
 def selected_text_encoders() -> dict[str, str]:
     """What each model with a swappable encoder is currently set to load."""
-    return {b["id"]: clip_for(b) for b in cat.BUNDLES
-            if b["family"] in _SWAPPABLE_ENCODER_FAMILIES}
+    out = {b["id"]: clip_for(b) for b in cat.BUNDLES
+           if b["family"] in _SWAPPABLE_ENCODER_FAMILIES}
+    out.update({t["id"]: t["selected"] for t in _custom_encoder_targets()})
+    return out
 
 
 def set_text_encoder(bundle_id: str, name: str) -> None:
+    if bundle_id.startswith("custom:"):
+        _set_custom_text_encoder(bundle_id, name)
+        return
     b = cat.get(bundle_id)
     if b["family"] not in _SWAPPABLE_ENCODER_FAMILIES:
         raise ValueError(f"{b['label']} doesn't take a swappable text encoder.")
@@ -4375,6 +4466,28 @@ def set_text_encoder(bundle_id: str, name: str) -> None:
             "quant of its own."
         )
     settings.set_text_encoder(bundle_id, safe)
+
+
+def _set_custom_text_encoder(key: str, name: str) -> None:
+    """Point a downloaded model at another encoder: a T5 for FLUX.1, otherwise one of
+    the same architecture as its base's."""
+    target = next((t for t in _custom_encoder_targets() if t["id"] == key), None)
+    if not target:
+        raise ValueError(f"'{key[len('custom:'):]}' doesn't take a swappable text encoder.")
+    safe = os.path.basename(name or "")
+    if safe and not (cat.TE_DIR / safe).exists():
+        raise FileNotFoundError(safe)
+    if safe and target["kind"] == "t5" and _is_t5(safe) is False:
+        raise ValueError(f"{safe} isn't a T5 encoder — a FLUX.1 model reads CLIP-L plus "
+                         "a T5 (e.g. t5xxl_fp8_e4m3fn or a T5 GGUF).")
+    if (safe and target["kind"] == "single"
+            and (_is_t5(safe) or not _fits(_encoder_width(safe),
+                                           _encoder_width(target["default"])))):
+        raise ValueError(
+            f"{safe} is a different text-encoder architecture than {target['name']}'s "
+            f"base was trained against ({target['default']}). Pick an encoder built for "
+            "that model, or a lighter quant of its own.")
+    settings.set_text_encoder(key, safe)
 
 
 _SHARD_RE = re.compile(r"^(?P<stem>.*?)-\d{5}-of-\d{5}\.safetensors$", re.I)
@@ -4511,6 +4624,10 @@ def delete_text_encoder(name: str) -> None:
         if (b["family"] in _SWAPPABLE_ENCODER_FAMILIES
                 and cat.installed(b) and clip_for(b) == safe):
             raise ValueError(f"{b['label']} is using {safe}. Point it at another encoder first.")
+    for t in _custom_encoder_targets():
+        if t["selected"] == safe and safe != t["default"]:
+            raise ValueError(f"{t['name']} is using {safe}. Point it at another encoder "
+                             "first.")
     p.unlink()
 
 
