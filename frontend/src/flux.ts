@@ -130,7 +130,8 @@ export function guidanceFor(op: GenOp, models: FluxModel[], picked = ""): number
   // FLUX 3 Klein is guidance-distilled: a real cfg of 1 (no negative pass) is its
   // published setting, and raising it only costs time.
   if (pickedModel?.family === "flux3") return 1;
-  if (pickedModel?.family === "qwen") return QWEN_CFG[pickedModel.name] ?? 4;
+  if (pickedModel?.family === "qwen")
+    return QWEN_CFG[pickedModel.base_name ?? pickedModel.name] ?? 4;
   if (pickedModel?.family === "flux2") {
     return isKlein(pickedModel) ? 3.5 : 2.5;
   }
@@ -149,7 +150,8 @@ export function stepsFor(op: GenOp, models: FluxModel[], picked = ""): number {
   const pickedModel = models.find((m) => m.name === name);
   if (isKlein(pickedModel)) return 8;
   if (pickedModel?.family === "flux3") return 16;
-  if (pickedModel?.family === "qwen") return QWEN_STEPS[pickedModel.name] ?? 50;
+  if (pickedModel?.family === "qwen")
+    return QWEN_STEPS[pickedModel.base_name ?? pickedModel.name] ?? 50;
   if (pickedModel?.family === "flux2") return 35;
   return 20;
 }

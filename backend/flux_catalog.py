@@ -67,9 +67,11 @@ STAGING_DIR = MODELS_DIR / ".shards"
 # release) and is listed in a dropdown under that parent rather than beside it.
 GROUPS = [
     {"id": "flux3-klein", "title": "FLUX 3 Image Klein",
-     "blurb": "Black Forest Labs' newest distilled model."},
+     "blurb": "Black Forest Labs' newest distilled model. Every quantized build takes "
+              "the same LoRAs as the unquantized one."},
     {"id": "flux2-dev", "title": "FLUX.2 [dev]",
-     "blurb": "The full-size FLUX.2 — highest fidelity, heaviest to run."},
+     "blurb": "The full-size FLUX.2 — highest fidelity, heaviest to run. Its quantized "
+              "builds bring it within reach of 24 GB cards and take the same LoRAs."},
     {"id": "flux2-klein-9b", "title": "FLUX.2 [klein] 9B",
      "blurb": "Distilled 9B FLUX.2: 8 steps, conditions on Qwen3-8B. Every quantized "
               "build takes the same LoRAs as the unquantized one."},
@@ -77,32 +79,166 @@ GROUPS = [
      "blurb": "The smallest FLUX.2: distilled 4B, conditions on Qwen3-4B. Its LoRAs are "
               "not interchangeable with 9B's, but work on every 4B build."},
     {"id": "qwen-image", "title": "Qwen-Image",
-     "blurb": "Alibaba's 20B create + edit pairs — best at legible text in images."},
+     "blurb": "Alibaba's 20B create + edit pairs — best at legible text in images. Each "
+              "quantized build is a matched pair at one level and takes the same LoRAs."},
     {"id": "wan22", "title": "Wan 2.2 (video)",
-     "blurb": "Image-to-video."},
+     "blurb": "Image-to-video. Quantized builds shrink both experts together."},
 ]
 
 KLEIN_GROUPS = ("flux2-klein-9b", "flux2-klein-4b")
 
 # --------------------------------------------------------------------------- #
-# [klein] quantized builds
+# Quantized builds
 # --------------------------------------------------------------------------- #
-# Every quantized FLUX.2 [klein] (9B and 4B distilled) published as a single file:
-# unsloth's GGUF conversions and BFL's own fp8. NVFP4 is left out — it only runs fast
-# on Blackwell — and so is the F16 GGUF, which is BF16's size with a narrower range.
+# Every base model has a ladder of quantized builds, each published as single files:
+# GGUF conversions (unsloth, city96, QuantStack) plus the publisher's or ComfyUI's own
+# fp8/int8 safetensors. NVFP4 is left out (it only runs fast on Blackwell), so are
+# sharded files (UNETLoader takes one file), so is an F16 GGUF beside a BF16 one, and so
+# are builds whose card makes no ComfyUI claim.
 #
 # All of them are straight conversions: tensor names are the bf16 checkpoint's own,
-# so a LoRA trained for unquantized [klein] binds to every build of the same size
+# so a LoRA trained for the unquantized model binds to every build of it
 # (`flux_client._unet_width`/`_unet_blocks` read the same numbers off a GGUF header as
-# off a safetensors one). The VAE is byte-identical across 4B and 9B (sha256
-# ca70d220…), which is why every klein bundle saves it under the one filename.
+# off a safetensors one). That is what `quant_of` encodes, and `lora_base` reads it.
 #
-# The encoder is paired by tier: down to Q6_K the transformer gets Qwen3 at Q8_0, and
-# Q5 and below gets Q4_K_M so the pair keeps shrinking together. Either can be swapped
-# in the encoder picker afterwards.
+# The encoder is paired by tier: down to Q6_K a build keeps the high-tier encoder and
+# Q5 and below get the low-tier one, so the pair keeps shrinking together. Either can
+# be swapped in the encoder picker afterwards.
 #
-# (quant, file in the repo, transformer GB). Quality-descending: this is also the
-# order `_default_for` picks in, so the best installed build is the default.
+# Each ladder lists (quant, {expert key: (repo, path)}, GB per expert), in quality
+# order — that is also the order `_default_for` picks in, so the best installed build
+# is the default. A few K_S files are larger than their K_M sibling; that is upstream's
+# packing, and the list stays in quality order regardless.
+
+# Repos that need an accepted licence and a token. A build is gated if any file it
+# downloads is.
+_GATED_REPOS = {
+    "black-forest-labs/FLUX.2-klein-9B",
+    "black-forest-labs/FLUX.2-klein-9b-fp8",
+    "black-forest-labs/flux-3-image-klein-comfy",
+    "black-forest-labs/FLUX.2-dev",
+}
+
+_HIGH_TIER = ("BF16", "Q8_0", "fp8", "fp8mixed", "fp8_scaled", "int8", "Q6_K")
+
+_QUANT_NOTES = {
+    "BF16": "GGUF at bf16 — the unquantized weights, but memory-mapped read-only, so it "
+            "loads on machines with less RAM than the safetensors release needs.",
+    "Q8_0": "8-bit GGUF (blocks of 32 with a scale each).",
+    "fp8": "Black Forest Labs' own fp8 build (safetensors). Stored in 8 bits; Ampere "
+           "and older GPUs compute it in bf16.",
+    "fp8mixed": "ComfyUI's fp8 build (safetensors), with the most sensitive layers kept "
+                "at higher precision.",
+    "fp8_scaled": "ComfyUI's scaled fp8 build (safetensors). Ampere and older GPUs "
+                  "compute it in bf16.",
+    "int8": "Black Forest Labs' own int8 build (ConvRot, safetensors) — the release "
+            "meant for smaller cards. Its text encoder is int8 too.",
+    "Q6_K": "6-bit K-quant GGUF.",
+    "UD-Q5_K_XL": "unsloth's dynamic 5-bit GGUF — sensitive layers kept at higher "
+                  "precision.",
+    "Q5_K_M": "5-bit K-quant GGUF, medium.",
+    "Q5_K_S": "5-bit K-quant GGUF, small.",
+    "Q5_1": "5-bit legacy GGUF (with offset).",
+    "Q5_0": "5-bit legacy GGUF.",
+    "UD-Q4_K_XL": "unsloth's dynamic 4-bit GGUF — sensitive layers kept at higher "
+                  "precision. unsloth's recommended build.",
+    "Q4_K_M": "4-bit K-quant GGUF, medium.",
+    "Q4_K_S": "4-bit K-quant GGUF, small.",
+    "Q4_1": "4-bit legacy GGUF (with offset).",
+    "Q4_0": "4-bit legacy GGUF.",
+    "UD-Q3_K_XL": "unsloth's dynamic 3-bit GGUF — sensitive layers kept at higher "
+                  "precision.",
+    "Q3_K_M": "3-bit K-quant GGUF, medium.",
+    "Q3_K_S": "3-bit K-quant GGUF, small.",
+    "UD-Q2_K_XL": "unsloth's dynamic 2-bit GGUF — the smallest build, for very small "
+                  "cards.",
+    "Q2_K": "2-bit K-quant GGUF — the smallest build, for very small cards.",
+}
+
+
+def _resources(t_gb: float, e_gb: float, mmapped: bool, parked_gb: float | None = None,
+               extra_gb: float = 3) -> dict:
+    """Recommended system resources for a transformer + encoder pair. Estimates.
+
+    `vram_gb` keeps both resident (fastest); `min_vram_gb` relies on ComfyUI offloading
+    one while the other runs. A GGUF is mapped read-only into page cache, so system RAM
+    only has to hold whichever model is parked; a safetensors file is mapped privately
+    and counts in full (see the ENOMEM note on [klein] 9B Q8_0's origin, git a738e3f).
+
+    `t_gb` is the transformer that is resident at once. A two-expert bundle (Qwen's
+    create + edit, Wan's high + low noise) only ever holds one, but parks both in RAM:
+    `parked_gb` is that total. `extra_gb` is activations — Wan's 81 frames at 720p need
+    far more than an image does.
+    """
+    parked = t_gb if parked_gb is None else parked_gb
+    ram = max(t_gb, e_gb) + 6 if mmapped else parked + e_gb + 6
+    return {"vram_gb": round(t_gb + e_gb + extra_gb), "min_vram_gb": round(max(t_gb, e_gb) + 2),
+            "ram_gb": round(ram)}
+
+
+def _quant_variants(parent: dict, ladder: list, enc_hi: tuple, enc_lo: tuple, *,
+                    id_prefix: str, name: str, vae: tuple | None = None,
+                    id_suffix: dict | None = None, extra_gb: float = 3,
+                    hi_tier: tuple = _HIGH_TIER) -> list[dict]:
+    """Every quantized build of `parent` as a catalog bundle.
+
+    `ladder`: (quant, {expert key: (repo, path)}, GB per expert). `enc_hi`/`enc_lo`:
+    (repo, path, GB) — or None for the low tier when there is nothing smaller worth
+    pairing. `vae` overrides the parent's VAE file spec, given with the GB it adds.
+    `id_suffix` maps a quant to the id suffix it shipped with, so settings keyed on an
+    existing id (encoder, LoRAs) survive. `hi_tier` is the quants that keep `enc_hi`.
+    """
+    vae_spec, vae_gb = vae if vae else (
+        next(f for f in parent["files"] if f[2] == "vae"), 0.35)
+    vae_file = vae_spec[3] if len(vae_spec) > 3 else os.path.basename(vae_spec[1])
+    labels = parent.get("unet_labels") or {}
+    out = []
+    for quant, experts, t_gb in ladder:
+        enc = enc_hi if quant in hi_tier or not enc_lo else enc_lo
+        enc_repo, enc_path, e_gb = enc
+        files = [(repo, path, "unet") for repo, path in experts.values()]
+        files += [(enc_repo, enc_path, "text_encoders"), vae_spec]
+        names = {k: os.path.basename(p) for k, (_, p) in experts.items()}
+        gguf_t = all(n.lower().endswith(".gguf") for n in names.values())
+        suffix = (id_suffix or {}).get(quant, quant.lower())
+        b = {
+            "id": f"{id_prefix}-{suffix}",
+            "label": f"{name} — {quant}",
+            "family": parent["family"],
+            "group": parent["group"],
+            "quant_of": parent["id"],
+            "quant": quant,
+            "roles": list(parent["roles"]),
+            "blurb": _QUANT_NOTES[quant],
+            "size_gb": round(t_gb * len(experts) + e_gb + vae_gb, 1),
+            **_resources(t_gb, e_gb, mmapped=gguf_t,
+                         parked_gb=t_gb * len(experts), extra_gb=extra_gb),
+            "gated": any(f[0] in _GATED_REPOS for f in files),
+            **names,
+            # A .gguf loads through UnetLoaderGGUF and ignores this; an fp8/int8 file is
+            # already quantized and must not be cast again.
+            "weight_dtype": "default",
+            "clip": os.path.basename(enc_path),
+            "vae": vae_file,
+            "files": files,
+        }
+        if labels:
+            b["unet_labels"] = {names[k]: f"{labels[parent[k]]} — {quant}"
+                                for k in names if parent.get(k) in labels}
+        for key in ("edit_encode", "ref_method"):
+            if key in parent:
+                b[key] = parent[key]
+        out.append(b)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# [klein] ladders
+# --------------------------------------------------------------------------- #
+# unsloth's GGUF conversions and BFL's own fp8. The VAE is byte-identical across 4B and
+# 9B (sha256 ca70d220…), which is why every klein bundle saves it under the one filename.
+#
+# (quant, file in the repo, transformer GB).
 _KLEIN_QUANTS = {
     "9b": [
         ("BF16", "flux-2-klein-9b-BF16.gguf", 18.16),
@@ -140,88 +276,166 @@ _KLEIN_QUANTS = {
     ],
 }
 
-# Qwen3 encoder GGUFs per [klein] size: (high tier, low tier) as (file, GB).
+# Qwen3 encoder GGUFs per [klein] size: repo, then (high tier, low tier) as (file, GB).
 _KLEIN_ENCODERS = {
     "9b": ("unsloth/Qwen3-8B-GGUF", ("Qwen3-8B-Q8_0.gguf", 8.71), ("Qwen3-8B-Q4_K_M.gguf", 5.03)),
     "4b": ("unsloth/Qwen3-4B-GGUF", ("Qwen3-4B-Q8_0.gguf", 4.28), ("Qwen3-4B-Q4_K_M.gguf", 2.50)),
 }
 _KLEIN_VAE_GB = 0.17
-_HIGH_TIER = ("BF16", "Q8_0", "fp8", "Q6_K")
 
-_QUANT_NOTES = {
-    "BF16": "GGUF at bf16 — the unquantized weights, but memory-mapped read-only, so it "
-            "loads on machines with less RAM than the safetensors release needs.",
-    "Q8_0": "8-bit GGUF (blocks of 32 with a scale each).",
-    "fp8": "Black Forest Labs' own fp8 build (safetensors). Stored in 8 bits; Ampere "
-           "and older GPUs compute it in bf16.",
-    "Q6_K": "6-bit K-quant GGUF.",
-    "Q5_K_M": "5-bit K-quant GGUF, medium.",
-    "Q5_K_S": "5-bit K-quant GGUF, small.",
-    "Q5_1": "5-bit legacy GGUF (with offset).",
-    "Q5_0": "5-bit legacy GGUF.",
-    "Q4_K_M": "4-bit K-quant GGUF, medium.",
-    "Q4_K_S": "4-bit K-quant GGUF, small.",
-    "Q4_1": "4-bit legacy GGUF (with offset).",
-    "Q4_0": "4-bit legacy GGUF.",
-    "Q3_K_M": "3-bit K-quant GGUF, medium.",
-    "Q3_K_S": "3-bit K-quant GGUF, small.",
-    "Q2_K": "2-bit K-quant GGUF — the smallest build, for very small cards.",
+
+def _klein_variants(parent: dict, size: str) -> list[dict]:
+    """Every quantized build of [klein] `size` ("9b"/"4b")."""
+    enc_repo, (hi, hi_gb), (lo, lo_gb) = _KLEIN_ENCODERS[size]
+    name = size.upper()
+    ladder = [(q, {"unet": (f"black-forest-labs/FLUX.2-klein-{size}-fp8" if q == "fp8"
+                            else f"unsloth/FLUX.2-klein-{name}-GGUF", f)}, gb)
+              for q, f, gb in _KLEIN_QUANTS[size]]
+    return _quant_variants(
+        parent, ladder, (enc_repo, hi, hi_gb), (enc_repo, lo, lo_gb),
+        id_prefix=f"flux2-klein-{size}", name=f"FLUX.2 [klein] {name}",
+        # Every build fetches the VAE from unsloth's open mirror, even beside BFL's
+        # gated bf16 release — the same file, under the same name.
+        vae=((f"unsloth/FLUX.2-klein-{name}", "vae/diffusion_pytorch_model.safetensors",
+              "vae", "flux2-klein-vae.safetensors"), _KLEIN_VAE_GB),
+        # Q8_0 keeps the id it shipped with; settings (encoder, LoRAs) are keyed on it.
+        id_suffix={"Q8_0": "q8", "BF16": "bf16-gguf"})
+
+
+# --------------------------------------------------------------------------- #
+# FLUX 3 Image Klein ladder
+# --------------------------------------------------------------------------- #
+# unsloth's GGUFs (their own "UD" dynamic quants interleaved with the plain K-quants)
+# and BFL's int8 from the same ComfyUI packaging the bf16 release comes from. The int8
+# encoder rides on the low tier. Every build is gated regardless: the encoders and the
+# VAE only ship in BFL's repo.
+_FLUX3_GGUF = "unsloth/flux-3-image-klein-GGUF"
+_FLUX3_COMFY = "black-forest-labs/flux-3-image-klein-comfy"
+_FLUX3_LADDER = [
+    ("BF16", {"unet": (_FLUX3_GGUF, "flux-3-image-klein-BF16.gguf")}, 11.10),
+    ("Q8_0", {"unet": (_FLUX3_GGUF, "flux-3-image-klein-Q8_0.gguf")}, 6.09),
+    ("int8", {"unet": (_FLUX3_COMFY,
+                       "diffusion_models/flux3-image-klein-int8-convrot.safetensors")}, 5.83),
+    ("Q6_K", {"unet": (_FLUX3_GGUF, "flux-3-image-klein-Q6_K.gguf")}, 4.80),
+    ("UD-Q5_K_XL", {"unet": (_FLUX3_GGUF, "flux-3-image-klein-UD-Q5_K_XL.gguf")}, 4.48),
+    ("Q5_K_M", {"unet": (_FLUX3_GGUF, "flux-3-image-klein-Q5_K_M.gguf")}, 4.22),
+    ("UD-Q4_K_XL", {"unet": (_FLUX3_GGUF, "flux-3-image-klein-UD-Q4_K_XL.gguf")}, 3.93),
+    ("Q4_K_M", {"unet": (_FLUX3_GGUF, "flux-3-image-klein-Q4_K_M.gguf")}, 3.67),
+    ("UD-Q3_K_XL", {"unet": (_FLUX3_GGUF, "flux-3-image-klein-UD-Q3_K_XL.gguf")}, 3.28),
+    ("Q3_K_M", {"unet": (_FLUX3_GGUF, "flux-3-image-klein-Q3_K_M.gguf")}, 3.01),
+    ("UD-Q2_K_XL", {"unet": (_FLUX3_GGUF, "flux-3-image-klein-UD-Q2_K_XL.gguf")}, 2.62),
+]
+_FLUX3_ENC_HI = (_FLUX3_COMFY, "text_encoders/qwen3vl_4b_bf16.safetensors", 8.88)
+_FLUX3_ENC_LO = (_FLUX3_COMFY, "text_encoders/qwen3vl_4b_int8_convrot.safetensors", 4.86)
+# BFL's int8 release is a pair — an int8 transformer meant to run beside the int8
+# encoder on a small card — so int8 takes the low tier here despite its bit width.
+_FLUX3_HIGH_TIER = tuple(q for q in _HIGH_TIER if q != "int8")
+
+
+# --------------------------------------------------------------------------- #
+# FLUX.2 [dev] ladder
+# --------------------------------------------------------------------------- #
+# city96's GGUFs (the conversion city96's ComfyUI-GGUF is written against) and
+# ComfyUI's fp8mixed. The bf16 Mistral encoder is 35.6 GB — bigger than the Q8
+# transformer — so even the high tier pairs with ComfyUI's fp8 one, and Q5 and below
+# take unsloth's Q4_K_M GGUF of the same Mistral Small 3.2 (the encoder city96's card
+# links; ComfyUI-GGUF reads it as `llama` arch).
+#
+# The VAE is ComfyUI's ungated copy, saved under its own name: FLUX 3's bundle already
+# saves a *different* file as `flux2-vae.safetensors`, and BFL's own `ae.safetensors`
+# (the bf16 parent's) is gated, which would gate every build here for no reason.
+_DEV_GGUF = "city96/FLUX.2-dev-gguf"
+_DEV_COMFY = "Comfy-Org/Flux-2-Dev"
+_DEV_LADDER = [
+    ("BF16", 64.45), ("Q8_0", 35.00), ("fp8mixed", 35.46), ("Q6_K", 27.40),
+    ("Q5_K_M", 24.06), ("Q5_K_S", 23.22), ("Q5_1", 25.19), ("Q5_0", 23.22),
+    ("Q4_K_M", 20.08), ("Q4_K_S", 19.30), ("Q4_1", 21.26), ("Q4_0", 19.30),
+    ("Q3_K_M", 15.96), ("Q3_K_S", 15.78), ("Q2_K", 12.86),
+]
+_DEV_LADDER = [
+    (q, {"unet": (_DEV_COMFY, "split_files/diffusion_models/flux2_dev_fp8mixed.safetensors")
+         if q == "fp8mixed" else (_DEV_GGUF, f"flux2-dev-{q}.gguf")}, gb)
+    for q, gb in _DEV_LADDER
+]
+_DEV_ENC_HI = (_DEV_COMFY, "split_files/text_encoders/mistral_3_small_flux2_fp8.safetensors",
+               18.03)
+_DEV_ENC_LO = ("unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF",
+               "Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf", 14.33)
+_DEV_VAE = ((_DEV_COMFY, "split_files/vae/flux2-vae.safetensors", "vae",
+             "flux2-dev-vae-comfy.safetensors"), 0.34)
+
+
+# --------------------------------------------------------------------------- #
+# Qwen-Image ladders
+# --------------------------------------------------------------------------- #
+# A Qwen bundle ships a create *and* an edit transformer, so every build is a matched
+# pair at one quant level from one publisher — unsloth's, which is the only one with
+# both halves of both generations. The encoder stays ComfyUI's fp8 Qwen2.5-VL at every
+# tier: a GGUF of it needs a separate mmproj file for the vision tower, and without it
+# the edit half silently loses its reference images.
+#
+# (quant, create GB, edit GB).
+_QWEN_QUANTS = ("BF16", "Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q5_1", "Q5_0",
+                "Q4_K_M", "Q4_K_S", "Q4_1", "Q4_0", "Q3_K_M", "Q3_K_S", "Q2_K")
+_QWEN_2512_GB = {
+    "BF16": (40.87, 40.87), "Q8_0": (22.35, 22.35), "Q6_K": (17.95, 17.95),
+    "Q5_K_M": (15.40, 15.40), "Q5_K_S": (14.30, 14.38), "Q5_1": (15.39, 15.39),
+    "Q5_0": (14.40, 14.40), "Q4_K_M": (13.30, 12.84), "Q4_K_S": (12.32, 12.47),
+    "Q4_1": (12.84, 12.84), "Q4_0": (11.85, 11.85), "Q3_K_M": (9.01, 9.92),
+    "Q3_K_S": (9.28, 9.27), "Q2_K": (7.74, 7.74),
+}
+_QWEN_1_GB = {
+    "BF16": (40.87, 40.87), "Q8_0": (22.35, 21.76), "Q6_K": (17.18, 17.95),
+    "Q5_K_M": (15.40, 15.40), "Q5_K_S": (14.30, 14.35), "Q5_1": (15.39, 15.39),
+    "Q5_0": (14.40, 14.40), "Q4_K_M": (12.84, 12.84), "Q4_K_S": (12.33, 12.27),
+    "Q4_1": (12.84, 12.84), "Q4_0": (11.85, 11.85), "Q3_K_M": (9.01, 9.01),
+    "Q3_K_S": (8.76, 9.10), "Q2_K": (7.74, 6.82),
 }
 
 
-def _resources(t_gb: float, e_gb: float, mmapped: bool) -> dict:
-    """Recommended system resources for a transformer + encoder pair. Estimates.
-
-    `vram_gb` keeps both resident (fastest); `min_vram_gb` relies on ComfyUI offloading
-    one while the other runs. A GGUF is mapped read-only into page cache, so system RAM
-    only has to hold whichever model is parked; a safetensors file is mapped privately
-    and counts in full (see the ENOMEM note on [klein] 9B Q8_0's origin, git a738e3f).
-    """
-    ram = max(t_gb, e_gb) + 6 if mmapped else t_gb + e_gb + 6
-    return {"vram_gb": round(t_gb + e_gb + 3), "min_vram_gb": round(max(t_gb, e_gb) + 2),
-            "ram_gb": round(ram)}
-
-
-def _klein_variants(size: str) -> list[dict]:
-    """Every quantized build of [klein] `size` ("9b"/"4b") as a catalog bundle."""
-    enc_repo, enc_hi, enc_lo = _KLEIN_ENCODERS[size]
-    name = size.upper()
-    out = []
-    for quant, fname, t_gb in _KLEIN_QUANTS[size]:
-        enc_file, e_gb = enc_hi if quant in _HIGH_TIER else enc_lo
-        fp8 = quant == "fp8"
-        # Q8_0 keeps the id it shipped with; settings (encoder, LoRAs) are keyed on it.
-        suffix = {"Q8_0": "q8", "BF16": "bf16-gguf"}.get(quant, quant.lower())
-        repo = (f"black-forest-labs/FLUX.2-klein-{size}-fp8" if fp8
-                else f"unsloth/FLUX.2-klein-{name}-GGUF")
-        out.append({
-            "id": f"flux2-klein-{size}-{suffix}",
-            "label": f"FLUX.2 [klein] {name} — {quant}",
-            "family": FAMILY_FLUX2,
-            "group": f"flux2-klein-{size}",
-            "quant_of": f"flux2-klein-{size}",
-            "quant": quant,
-            "roles": [ROLE_CREATE, ROLE_EDIT],
-            "blurb": _QUANT_NOTES[quant],
-            "size_gb": round(t_gb + e_gb + _KLEIN_VAE_GB, 1),
-            **_resources(t_gb, e_gb, mmapped=not fp8),
-            # BFL gates its 9B repos (the fp8 one included); its 4B and unsloth's
-            # mirrors are open.
-            "gated": fp8 and size == "9b",
-            "unet": fname,
-            # A .gguf loads through UnetLoaderGGUF and ignores this; the fp8 file is
-            # already quantized and must not be cast again.
-            "weight_dtype": "default",
-            "clip": enc_file,
-            "vae": "flux2-klein-vae.safetensors",
-            "files": [
-                (repo, fname, "unet"),
-                (enc_repo, enc_file, "text_encoders"),
-                (f"unsloth/FLUX.2-klein-{name}", "vae/diffusion_pytorch_model.safetensors",
-                 "vae", "flux2-klein-vae.safetensors"),
-            ],
-        })
+def _qwen_variants(parent: dict, create: tuple, edit: tuple, sizes: dict,
+                   id_prefix: str, name: str) -> list[dict]:
+    """`create`/`edit`: (repo, filename prefix). The encoder is the parent's."""
+    enc = next(f for f in parent["files"] if f[2] == "text_encoders")
+    ladder = []
+    for q in _QWEN_QUANTS:
+        c_gb, e_gb = sizes[q]
+        ladder.append((q, {"unet": (create[0], f"{create[1]}-{q}.gguf"),
+                           "unet_edit": (edit[0], f"{edit[1]}-{q}.gguf")},
+                       max(c_gb, e_gb)))
+    out = _quant_variants(parent, ladder, (enc[0], enc[1], 9.38), None,
+                          id_prefix=id_prefix, name=name)
+    # Disk is the two real sizes, not twice the larger one.
+    for b, q in zip(out, _QWEN_QUANTS):
+        b["size_gb"] = round(sum(sizes[q]) + 9.38 + 0.25, 1)
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Wan 2.2 ladder
+# --------------------------------------------------------------------------- #
+# QuantStack's GGUFs, both experts per level, and ComfyUI's fp8_scaled pair. There is
+# no BF16 GGUF, and QuantStack ships Q4_0/Q4_1 for the low-noise expert only — half a
+# model — so those levels are out. Q5 and below pair with ComfyUI's fp8 umt5.
+_WAN_GGUF = "QuantStack/Wan2.2-I2V-A14B-GGUF"
+_WAN_COMFY = "Comfy-Org/Wan-2.2"
+_WAN_LADDER = [
+    ("Q8_0", 15.41), ("fp8_scaled", 14.29), ("Q6_K", 12.00), ("Q5_K_M", 10.79),
+    ("Q5_K_S", 10.14), ("Q5_1", 11.02), ("Q5_0", 10.31), ("Q4_K_M", 9.65),
+    ("Q4_K_S", 8.75), ("Q3_K_M", 7.18), ("Q3_K_S", 6.52), ("Q2_K", 5.30),
+]
+_WAN_LADDER = [
+    (q, {"unet": (_WAN_COMFY, "split_files/diffusion_models/"
+                              "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors"),
+         "unet_low": (_WAN_COMFY, "split_files/diffusion_models/"
+                                  "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors")}
+     if q == "fp8_scaled" else
+     {"unet": (_WAN_GGUF, f"HighNoise/Wan2.2-I2V-A14B-HighNoise-{q}.gguf"),
+      "unet_low": (_WAN_GGUF, f"LowNoise/Wan2.2-I2V-A14B-LowNoise-{q}.gguf")}, gb)
+    for q, gb in _WAN_LADDER
+]
+_WAN_ENC_LO = (_WAN_COMFY, "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+               6.74)
 
 
 # --------------------------------------------------------------------------- #
@@ -243,7 +457,10 @@ def _klein_variants(size: str) -> list[dict]:
 # checkpoint at the precision it shipped in, which is what an already-quantized or
 # small-enough one wants — casting it again (as the size heuristic for user-added models
 # would) only degrades it. A checkpoint too big for the card says so explicitly instead.
-BUNDLES = [
+#
+# These are the unquantized releases. `BUNDLES` (below) is this list with each one's
+# quantized ladder inserted right after it.
+_BASE_BUNDLES = [
     # FLUX 3 is its own family, not a FLUX.2 variant, although ComfyUI derives its model
     # class from Flux2 and it decodes through the same 128-channel VAE. The graph is
     # different where it matters: a plain KSampler on euler/simple (the timestep shift
@@ -369,9 +586,9 @@ BUNDLES = [
     },
     # The bf16 [klein] 9B above loads only on a machine with more RAM than its 16.9 GiB
     # transformer: safetensors maps it privately, and with no swap the kernel refuses
-    # the mapping outright (ENOMEM). Its GGUF builds below are mapped read-only, so they
-    # live in page cache and don't count against RAM — Q8_0 runs on 16 GB.
-    *_klein_variants("9b"),
+    # the mapping outright (ENOMEM). Its GGUF builds (`_LADDERS`) are mapped read-only,
+    # so they live in page cache and don't count against RAM — Q8_0 runs on 16 GB.
+    #
     # [klein] 4B, unquantized. ComfyUI's single-file packaging: the transformer and a
     # ready-to-load Qwen3-4B encoder, so unlike 9B nothing needs stitching. Ungated.
     {
@@ -399,7 +616,6 @@ BUNDLES = [
              "vae", "flux2-klein-vae.safetensors"),
         ],
     },
-    *_klein_variants("4b"),
     # Qwen splits create and edit across two separately fine-tuned checkpoints of one
     # 20B architecture — the same shape FLUX.1 had, where dev created and Kontext
     # edited. So a Qwen bundle ships both: `unet` creates, `unet_edit` edits, and
@@ -563,7 +779,60 @@ BUNDLES = [
     },
 ]
 
+
+def _wan_variants(parent: dict) -> list[dict]:
+    enc = next(f for f in parent["files"] if f[2] == "text_encoders")
+    # Wan's activations (81 frames at 720p) dwarf an image's; the parent's 80 GB
+    # recommendation is two-thirds of that.
+    return _quant_variants(parent, _WAN_LADDER, (enc[0], enc[1], 11.37), _WAN_ENC_LO,
+                           id_prefix="wan22-i2v-a14b", name="Wan 2.2 I2V A14B",
+                           extra_gb=40)
+
+
+# Each base bundle's quantized builds, by parent id.
+_LADDERS = {
+    "flux3-klein": lambda p: _quant_variants(
+        p, _FLUX3_LADDER, _FLUX3_ENC_HI, _FLUX3_ENC_LO, id_prefix="flux3-klein",
+        name="FLUX 3 Image Klein", hi_tier=_FLUX3_HIGH_TIER),
+    "flux2-dev-bfl": lambda p: _quant_variants(
+        p, _DEV_LADDER, _DEV_ENC_HI, _DEV_ENC_LO, id_prefix="flux2-dev",
+        name="FLUX.2 [dev]", vae=_DEV_VAE),
+    "flux2-klein-9b": lambda p: _klein_variants(p, "9b"),
+    "flux2-klein-4b": lambda p: _klein_variants(p, "4b"),
+    "qwen-image-2512": lambda p: _qwen_variants(
+        p, ("unsloth/Qwen-Image-2512-GGUF", "qwen-image-2512"),
+        ("unsloth/Qwen-Image-Edit-2511-GGUF", "qwen-image-edit-2511"),
+        _QWEN_2512_GB, "qwen-image-2512", "Qwen-Image 2512 + Edit 2511"),
+    "qwen-image": lambda p: _qwen_variants(
+        p, ("unsloth/Qwen-Image-GGUF", "qwen-image"),
+        ("unsloth/Qwen-Image-Edit-GGUF", "qwen-image-edit"),
+        _QWEN_1_GB, "qwen-image", "Qwen-Image + Edit"),
+    "wan22-i2v-a14b-fp16": _wan_variants,
+}
+
+BUNDLES = [b for parent in _BASE_BUNDLES
+           for b in (parent, *_LADDERS.get(parent["id"], lambda p: [])(parent))]
+
 _BY_ID = {b["id"]: b for b in BUNDLES}
+
+
+def base_unet(name: str) -> str:
+    """The unquantized file a quantized build's transformer stands in for — the
+    parent bundle's file under the same expert key. Anything else is its own base.
+
+    Per-file defaults (Qwen's steps and cfg) are keyed on the parent's filenames, and
+    a Q4 Edit 2511 must get 2511's settings, not the create defaults an unknown name
+    falls back to.
+    """
+    base = os.path.basename(name or "")
+    b = bundle_of_unet(base)
+    if not b or not b.get("quant_of"):
+        return base
+    parent = _BY_ID.get(b["quant_of"]) or {}
+    for key in _EXPERT_KEYS:
+        if b.get(key) == base and parent.get(key):
+            return parent[key]
+    return base
 
 # --------------------------------------------------------------------------- #
 # Control preprocessors

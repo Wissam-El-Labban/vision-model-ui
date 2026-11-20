@@ -429,7 +429,8 @@ def _default_guidance(unet, role: str) -> float:
     if fam == cat.FAMILY_WAN:
         return WAN_CFG
     if fam == cat.FAMILY_QWEN:
-        return _QWEN_CFG_BY_UNET.get(os.path.basename(unet or ""), QWEN_CFG)
+        # Through `base_unet`: a quantized build is keyed by the file it stands in for.
+        return _QWEN_CFG_BY_UNET.get(cat.base_unet(unet), QWEN_CFG)
     if fam == cat.FAMILY_FLUX3:
         return FLUX3_GUIDANCE
     if fam == cat.FAMILY_FLUX2:
@@ -450,7 +451,7 @@ def _default_steps(unet) -> int:
         # Every Qwen checkpoint publishes its own settings and they are all different.
         # None of them is distilled, so cutting the count costs quality rather than
         # only time — that trade is the Lightning LoRAs' job, not the default's.
-        return _QWEN_STEPS_BY_UNET.get(os.path.basename(unet or ""), QWEN_STEPS)
+        return _QWEN_STEPS_BY_UNET.get(cat.base_unet(unet), QWEN_STEPS)
     if cat.family_of(unet) == cat.FAMILY_FLUX2:
         return FLUX2_STEPS
     return DEFAULT_STEPS
@@ -2656,6 +2657,9 @@ def list_unets() -> list[dict]:
                     "bundle": b["id"] if b else None,
                     "group": b.get("group") if b else None,
                     "lora_base": cat.lora_base(b),
+                    # The unquantized file this one stands in for; per-file defaults
+                    # (Qwen's steps and cfg in flux.ts) are keyed on it.
+                    "base_name": cat.base_unet(p.name),
                     "family": cat.family_of(p.name),
                     "size_gb": round(p.stat().st_size / 1e9, 2),
                     "encoder": encoder_for(p.name),
@@ -3510,18 +3514,23 @@ def _inherit_loras(bundle: dict) -> None:
     same adapters, so moving from [klein] 9B bf16 to its Q4 shouldn't mean attaching
     them all over again. Only when the new build has no picks of its own, and only
     from a sibling that has some — the best-ranked one, as BUNDLES is quality order.
+
+    Copied per transformer: a Qwen build's create and edit halves are different
+    checkpoints with their own stacks, so each takes the sibling's matching half.
     """
     base = cat.lora_base(bundle)
-    targets = [u for u in cat.unets_of(bundle) if _takes_lora(u) and not _lora_picks(u)]
+    targets = {k: bundle[k] for k in cat._EXPERT_KEYS
+               if bundle.get(k) and _takes_lora(bundle[k]) and not _lora_picks(bundle[k])}
     if not base or not targets:
         return
     for other in cat.installed_bundles():
         if other["id"] == bundle["id"] or cat.lora_base(other) != base:
             continue
-        picks = _lora_picks(other["unet"])
-        if picks:
-            for u in targets:
-                settings.set_loras(u, picks)
+        picks = {k: _lora_picks(other[k]) for k in targets if other.get(k)}
+        if any(picks.values()):
+            for k, p in picks.items():
+                if p:
+                    settings.set_loras(targets[k], p)
             return
 
 

@@ -393,6 +393,9 @@ export interface FluxModel {
   /** The bundle LoRAs are made for: a quantized build's unquantized parent, else its
    *  own bundle. Every model sharing one takes the same adapters. */
   lora_base: string | null;
+  /** The unquantized file this one stands in for (its own name unless it is a
+   *  quantized build). Per-file defaults are keyed on it. */
+  base_name: string;
   family: string;
   size_gb: number;
   /** The text encoder the graph will actually load — the backend's `encoder_for`,
