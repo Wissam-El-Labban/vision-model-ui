@@ -12,6 +12,8 @@ import os
 import shutil
 from pathlib import Path
 
+from . import settings
+
 _RUNTIME = Path(__file__).resolve().parent.parent / "flux_runtime"
 COMFY_DIR = _RUNTIME / "ComfyUI"
 MODELS_DIR = COMFY_DIR / "models"
@@ -971,13 +973,27 @@ def missing_files(bundle: dict) -> list[tuple]:
     return [f for f in bundle["files"] if not file_path(f).exists()]
 
 
-def bundle_of_unet(name: str) -> dict | None:
-    """The bundle a UNet filename belongs to, or None for a user-added model."""
-    base = os.path.basename(name or "")
+def _catalog_bundle(base: str) -> dict | None:
     for b in BUNDLES:
         if base in {b.get(k) for k in _EXPERT_KEYS}:
             return b
     return None
+
+
+def bundle_of_unet(name: str) -> dict | None:
+    """The bundle a UNet filename belongs to, or None for a user-added model that
+    borrows nothing (a FLUX.1 one, which runs on the shared FLUX1_SHARED parts).
+
+    A downloaded FLUX.2 / FLUX 3 / Qwen finetune gets a *synthetic* bundle — see
+    `custom_bundle` — so every lookup that reads an encoder, VAE or LoRA base off the
+    bundle works on it unchanged.
+    """
+    base = os.path.basename(name or "")
+    b = _catalog_bundle(base)
+    if b:
+        return b
+    rec = custom_record(base)
+    return custom_bundle(base, rec) if rec and rec.get("base_bundle") else None
 
 
 def label_of_unet(name: str) -> str:
@@ -1024,7 +1040,7 @@ def bundle_rank(unet: str) -> int:
     alphabetically, so klein led it while dev was the default), which is how the UI
     ended up showing one model while another did the work.
     """
-    b = bundle_of_unet(unet)
+    b = _catalog_bundle(os.path.basename(unet or ""))
     return BUNDLES.index(b) if b else len(BUNDLES)
 
 
@@ -1056,6 +1072,9 @@ def family_of(unet: str) -> str:
     models/unet and share FLUX.1's encoders, which is the only family we can build a
     graph for without knowing what they are.
     """
+    rec = custom_record(unet)
+    if rec:
+        return rec["family"]
     b = bundle_of_unet(unet)
     return b["family"] if b else FAMILY_FLUX1
 
@@ -1069,7 +1088,13 @@ def roles_of(unet: str) -> list[str]:
     whose transformers genuinely split by role, and it's the only family a user-added
     model can land in (`family_of` says so). Letting the heuristic see every family
     meant a Wan file fell through it and came back as a *create* model.
+
+    A downloaded model's roles were settled when it was added (`flux_client.
+    pull_model`) and are read back from its record.
     """
+    rec = custom_record(unet)
+    if rec and rec.get("roles"):
+        return list(rec["roles"])
     b = bundle_of_unet(unet)
     if b and b["family"] != FAMILY_FLUX1:
         edit_unet = b.get("unet_edit")
@@ -1144,3 +1169,103 @@ def peak_gb(bundle: dict) -> float:
     """
     extra = max((m["shards_gb"] for m in pending_merges(bundle)), default=0.0)
     return round(needed_gb(bundle) + extra, 1)
+
+
+# --------------------------------------------------------------------------- #
+# User-downloaded models
+# --------------------------------------------------------------------------- #
+# A model the user pulled from HuggingFace or CivitAI (`flux_client.pull_model`). Its
+# header was read once at download time and the verdict stored in settings, keyed by
+# filename; these lookups read it back.
+#
+# Only a FLUX.1 model is self-sufficient: its encoders and VAE are the shared files
+# below, fetched on first use. A FLUX.2, FLUX 3 or Qwen finetune borrows the encoder
+# and VAE of the catalog bundle it was trained from, which has to be installed.
+FAMILY_LABELS = {FAMILY_FLUX1: "FLUX.1", FAMILY_FLUX2: "FLUX.2", FAMILY_FLUX3: "FLUX 3",
+                 FAMILY_QWEN: "Qwen-Image"}
+
+# FLUX.1's text encoders and VAE, shared by every FLUX.1 model the user adds. None of
+# these repos is gated, so no token is needed. BFL's own copies of the VAE are (schnell
+# included); Lumina 2 decodes through the same FLUX.1 VAE and ComfyUI's repackage of it
+# ships the file openly.
+FLUX1_SHARED = [
+    ("comfyanonymous/flux_text_encoders", "clip_l.safetensors", "clip"),
+    ("comfyanonymous/flux_text_encoders", "t5xxl_fp16.safetensors", "clip"),
+    ("Comfy-Org/Lumina_Image_2.0_Repackaged", "split_files/vae/ae.safetensors", "vae"),
+]
+FLUX1_SHARED_GB = 10.1
+
+
+def custom_record(name: str) -> dict | None:
+    return settings.get_custom_model(os.path.basename(name or ""))
+
+
+def is_checkpoint(name: str) -> bool:
+    """Whether this is an all-in-one checkpoint (transformer + encoders + VAE in one
+    file), which lives in models/checkpoints and loads through CheckpointLoaderSimple."""
+    rec = custom_record(name)
+    return bool(rec) and rec.get("kind") == "checkpoint"
+
+
+def model_path(name: str) -> Path:
+    """Where a pickable model file lives: models/checkpoints for a registered
+    all-in-one checkpoint, models/unet for everything else."""
+    base = os.path.basename(name or "")
+    return (CKPT_DIR if is_checkpoint(base) else UNET_DIR) / base
+
+
+def _base_build(base_id: str) -> dict | None:
+    """The installed build (parent or a quant) of a catalog model, parent first —
+    whichever one is on disk supplies the encoder and VAE a finetune of it borrows."""
+    for b in BUNDLES:
+        if lora_base(b) == base_id and installed(b):
+            return b
+    return None
+
+
+def custom_bundle(name: str, rec: dict) -> dict:
+    """A bundle-shaped stand-in for a downloaded finetune of a catalog model.
+
+    A copy of an installed build of its base — so `clip`, `vae`, `edit_encode` and the
+    like are that build's — with the transformer swapped for this file. `quant_of`
+    points at the base, so `lora_base` (and therefore LoRA compatibility) and
+    `base_unet` (per-file step/cfg defaults) treat it as one more build of that model.
+    `ready` is False while no build of the base is installed: the graph can't load
+    without its encoder and VAE, and the UI says which one to install.
+    """
+    base_id = rec["base_bundle"]
+    build = _base_build(base_id)
+    src = build or _BY_ID.get(base_id) or {}
+    b = {k: v for k, v in src.items() if k not in _EXPERT_KEYS and k != "unet_labels"}
+    b.update({
+        "id": f"custom:{name}",
+        "label": name,
+        "quant_of": base_id,
+        "base_build": src.get("id"),
+        "custom": True,
+        "ready": build is not None,
+        "files": [],
+        "merges": [],
+        "roles": list(rec.get("roles") or src.get("roles") or [ROLE_CREATE]),
+        "unet": name,
+        "weight_dtype": "default",
+    })
+    if rec.get("family") == FAMILY_QWEN and ROLE_EDIT in b["roles"]:
+        b["unet_edit"] = name
+    return b
+
+
+def custom_ready(name: str) -> tuple[bool, str | None]:
+    """(can it run now, what's missing) for a downloaded model."""
+    rec = custom_record(name)
+    if not rec:
+        return True, None
+    if rec.get("base_bundle"):
+        if _base_build(rec["base_bundle"]):
+            return True, None
+        base = _BY_ID.get(rec["base_bundle"])
+        return False, (base or {}).get("label", rec["base_bundle"])
+    if rec.get("family") == FAMILY_FLUX1 and rec.get("kind") != "checkpoint":
+        if any(not file_path(f).exists() for f in FLUX1_SHARED):
+            return False, "FLUX.1 text encoders and VAE"
+    return True, None

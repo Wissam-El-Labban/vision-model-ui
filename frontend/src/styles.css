@@ -2562,6 +2562,34 @@ button.res-meter.open {
   justify-content: space-between;
 }
 
+/* Custom models: name on one line, badges + source + size + readiness under it. */
+.custom-model-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.custom-model-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.custom-badge {
+  display: inline-block;
+  padding: 0 6px;
+  margin-right: 6px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.4));
+  border-radius: 999px;
+  font-size: 11px;
+}
+
+.custom-supported {
+  line-height: 1.5;
+}
+
 /* "That repo holds several encoders: …" arrives as a list, one per line. Keep the
    newlines rather than collapsing the candidates into one unreadable run. */
 .te-status {

@@ -7,7 +7,9 @@ import {
   deleteLora,
   deletePreprocessor,
   deleteTextEncoder,
+  fetchFluxModelParts,
   fluxTaskEvents,
+  MODEL_TYPES,
   getCivitaiToken,
   getFluxCatalog,
   getLoras,
@@ -51,6 +53,32 @@ function download(
     : start(onStatus, onProgress);
 }
 
+/** A downloaded model's file name without its extension. */
+function prettyName(name: string): string {
+  return name.replace(/\.(gguf|safetensors|sft)$/i, "");
+}
+
+const FAMILY_LABELS: Record<string, string> = {
+  flux1: "FLUX.1",
+  flux2: "FLUX.2",
+  flux3: "FLUX 3",
+  qwen: "Qwen-Image",
+  wan: "Wan",
+};
+
+/** The badge for a downloaded model: its family, narrowed where the role or group
+ *  says more (Kontext, Qwen-Image-Edit, which FLUX.2). */
+function familyLabel(m: FluxModel): string {
+  if (m.family === "flux1" && m.roles.includes("edit")) return "FLUX.1 Kontext";
+  if (m.family === "qwen" && m.roles.includes("edit")) return "Qwen-Image-Edit";
+  if (m.family === "flux2") {
+    if (m.group === "flux2-klein-9b") return "FLUX.2 [klein] 9B";
+    if (m.group === "flux2-klein-4b") return "FLUX.2 [klein] 4B";
+    if (m.group === "flux2-dev") return "FLUX.2 [dev]";
+  }
+  return FAMILY_LABELS[m.family] ?? m.family;
+}
+
 interface Props {
   models: FluxModel[]; // installed transformers, incl. user-added ones
   onChanged: () => void; // re-probe the app's model list after an install/remove
@@ -70,6 +98,11 @@ export default function ImageModels({ models, onChanged }: Props) {
   const [pct, setPct] = useState<number | null>(null);
   const [token, setToken] = useState("");
   const [repo, setRepo] = useState("");
+  // The Custom Models block: its own source, type pick and status line, like the
+  // LoRA block's — so a message about a model download lands next to its form.
+  const [modelSource, setModelSource] = useState<LoraSource>("huggingface");
+  const [modelType, setModelType] = useState("");
+  const [modelStatus, setModelStatus] = useState<string | null>(null);
   const [tes, setTes] = useState<FluxTextEncoders | null>(null);
   const [teRepo, setTeRepo] = useState("");
   // Kept apart from `status`: that renders up beside the bundle list, which on a long
@@ -130,7 +163,10 @@ export default function ImageModels({ models, onChanged }: Props) {
         for (const t of mine) {
           const [kind] = t.key.split(":");
           if (kind === "flux-install") install(t.meta.id, t);
-          else if (kind === "flux-pull") addRepo(t.meta.repo, t);
+          else if (kind === "flux-pull" && t.key.startsWith("flux-pull:parts:"))
+            fetchParts(t.meta.repo, t);
+          else if (kind === "flux-pull")
+            addRepo(t.meta.repo, (t.meta.source as LoraSource) ?? "huggingface", "", t);
           else if (kind === "te-pull") addTextEncoder(t.meta.repo, t);
           else if (kind === "lora-pull") addLora(t.meta.repo, t.meta.source as LoraSource, t);
           else if (kind === "prep-install") installPrep(t.meta.id, t);
@@ -200,28 +236,71 @@ export default function ImageModels({ models, onChanged }: Props) {
     await refresh();
   }
 
-  async function addRepo(name = repo.trim(), resume?: TaskInfo) {
+  async function addRepo(
+    name = repo.trim(),
+    source: LoraSource = modelSource,
+    family: string = modelType,
+    resume?: TaskInfo
+  ) {
     if (!name) return;
     setRepo(name);
+    setModelSource(source);
     setBusy("repo");
-    setStatus("starting…");
+    setModelStatus("starting…");
+    setPct(null);
+    // The backend's last status line says what was added and where to find it
+    // ("✓ Added … — pick it from the model menu"), so keep it rather than
+    // overwriting it with a generic "done".
+    let last = "";
+    try {
+      await download(
+        resume,
+        (s, p) => pullFluxModel(name, source, family, s, p),
+        (m) => {
+          last = m;
+          setModelStatus(m);
+        },
+        (p) => {
+          setModelStatus(
+            `${p.file} — ${(p.done / 1e9).toFixed(1)}/${(p.total / 1e9).toFixed(1)} GB`
+          );
+          setPct(p.pct);
+        }
+      );
+      setModelStatus(last.startsWith("✓") ? last : "✓ Added — pick it from the model menu.");
+      setPct(null);
+      setRepo("");
+      await refresh();
+      onChanged();
+    } catch (e) {
+      setModelStatus(`✗ ${(e as Error).message}`);
+      setPct(null);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function fetchParts(name: string, resume?: TaskInfo) {
+    setBusy("repo");
+    setModelStatus("starting…");
     setPct(null);
     try {
       await download(
         resume,
-        (s, p) => pullFluxModel(name, s, p),
-        (m) => setStatus(m),
+        (s, p) => fetchFluxModelParts(name, s, p),
+        (m) => setModelStatus(m),
         (p) => {
-          setStatus(`${p.file} — ${(p.done / 1e9).toFixed(1)}/${(p.total / 1e9).toFixed(1)} GB`);
+          setModelStatus(
+            `${p.file} — ${(p.done / 1e9).toFixed(1)}/${(p.total / 1e9).toFixed(1)} GB`
+          );
           setPct(p.pct);
         }
       );
-      setStatus("✓ added");
+      setModelStatus(`✓ ${name} is ready — pick it from the model menu.`);
       setPct(null);
-      setRepo("");
       onChanged();
     } catch (e) {
-      setStatus(`✗ ${(e as Error).message}`);
+      setModelStatus(`✗ ${(e as Error).message}`);
       setPct(null);
     } finally {
       setBusy(null);
@@ -229,11 +308,14 @@ export default function ImageModels({ models, onChanged }: Props) {
   }
 
   async function removeExtra(name: string) {
+    if (!confirm(`Remove ${name}? You'll have to download it again to use it.`)) return;
     try {
       await deleteFluxModel(name);
+      setModelStatus(`Removed ${name}`);
+      await refresh();
       onChanged();
     } catch (e) {
-      setStatus(`✗ ${(e as Error).message}`);
+      setModelStatus(`✗ ${(e as Error).message}`);
     }
   }
 
@@ -295,19 +377,48 @@ export default function ImageModels({ models, onChanged }: Props) {
   /** Saved on its own rather than as part of the download, so a key pasted once is
    *  there for every later adapter — and so a wrong one can be corrected without
    *  re-typing the model reference beside it. */
-  async function saveCivitaiKey() {
+  async function saveCivitaiKey(say: (m: string) => void = setLoraStatus) {
     if (!civitaiKey.trim()) return;
-    setBusy("lora");
-    setLoraStatus("saving key…");
+    setBusy("key");
+    say("saving key…");
     try {
       setCivitaiSource(await setCivitaiToken(civitaiKey.trim()));
       setCivitaiKey("");
-      setLoraStatus("✓ CivitAI key saved");
+      say("✓ CivitAI key saved");
     } catch (e) {
-      setLoraStatus(`✗ ${(e as Error).message}`);
+      say(`✗ ${(e as Error).message}`);
     } finally {
       setBusy(null);
     }
+  }
+
+  /** The CivitAI key field, shown under whichever download form has CivitAI picked.
+   *  One saved key serves both: it's a server-side setting, not per form. */
+  function civitaiKeyRow(say: (m: string) => void) {
+    return (
+      <div className="row">
+        <input
+          type="password"
+          value={civitaiKey}
+          onChange={(e) => setCivitaiKey(e.target.value)}
+          placeholder={
+            civitaiSource === "saved"
+              ? "API key saved — paste a new one to replace it"
+              : civitaiSource === "env"
+                ? "Using CIVITAI_TOKEN from the environment"
+                : "CivitAI API key (most downloads need one)"
+          }
+          onKeyDown={(e) => e.key === "Enter" && saveCivitaiKey(say)}
+        />
+        <button
+          className="btn"
+          onClick={() => saveCivitaiKey(say)}
+          disabled={busy !== null || !civitaiKey.trim()}
+        >
+          Save
+        </button>
+      </div>
+    );
   }
 
   async function addLora(
@@ -746,36 +857,129 @@ export default function ImageModels({ models, onChanged }: Props) {
                 </button>
               )}
 
-              <label className="lbl">Add a model from any repo</label>
+              {/* Custom models: anything FLUX or Qwen from HuggingFace or CivitAI,
+                  beside the catalog rather than instead of it. Laid out like the LoRA
+                  block below — source, reference, Add — plus a type pick for files
+                  whose header can't say (Qwen create vs. edit, say). */}
+              <div className="lbl">Custom models</div>
+              <div className="muted small">
+                Download a FLUX or Qwen model from HuggingFace or CivitAI. It shows up in the
+                list below and in the model menu, next to the models above.
+              </div>
               <div className="row">
+                <select
+                  className="lora-source"
+                  value={modelSource}
+                  onChange={(e) => setModelSource(e.target.value as LoraSource)}
+                  disabled={busy !== null}
+                  title="Where to download this model from"
+                >
+                  <option value="huggingface">HuggingFace</option>
+                  <option value="civitai">CivitAI</option>
+                </select>
                 <input
                   value={repo}
                   onChange={(e) => setRepo(e.target.value)}
-                  placeholder="owner/model (HuggingFace)"
+                  placeholder={
+                    modelSource === "civitai"
+                      ? "civitai.com/models/… or the id"
+                      : "owner/repo or owner/repo:file.safetensors"
+                  }
+                  onKeyDown={(e) => e.key === "Enter" && busy === null && addRepo()}
                 />
                 <button className="btn" onClick={() => addRepo()} disabled={busy !== null}>
                   {busy === "repo" ? "Adding…" : "⬇ Add"}
                 </button>
               </div>
+              <div className="row">
+                <label className="muted small" htmlFor="custom-model-type">
+                  Model type
+                </label>
+                <select
+                  id="custom-model-type"
+                  className="lora-source"
+                  value={modelType}
+                  onChange={(e) => setModelType(e.target.value)}
+                  disabled={busy !== null}
+                  title="Usually detected from the file. Pick one if detection can't tell."
+                >
+                  {MODEL_TYPES.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {modelSource === "civitai" && civitaiKeyRow(setModelStatus)}
               {busy === "repo" && (
                 <div className="bundle-progress">
                   <div className="progress">
                     <div className="progress-bar" style={{ width: `${pct ?? 0}%` }} />
                   </div>
-                  <div className="muted small">{status ?? "starting…"}</div>
+                  <div className="muted small">{modelStatus ?? "starting…"}</div>
                 </div>
               )}
-              <div className="muted small">
-                Extras run on FLUX.1's text encoder, so they need the FLUX.1 model installed.
+              {busy !== "repo" && modelStatus && (
+                <div className="muted small note te-status">{modelStatus}</div>
+              )}
+              <div className="muted small custom-supported">
+                <strong>Supported:</strong> FLUX.1 (dev, schnell, Krea, Kontext finetunes — incl.
+                CivitAI all-in-one checkpoints), FLUX.2 [dev] and [klein], FLUX 3 Klein, and
+                Qwen-Image / Qwen-Image-Edit.
+                <br />
+                FLUX.1 models download their shared text encoders and VAE (~10 GB) the first
+                time. FLUX.2, FLUX 3 and Qwen finetunes use the encoder and VAE of their base
+                model, so install that model above too.
+                <br />
+                Not supported: Stable Diffusion (SD 1.5, SDXL, Pony, Illustrious) checkpoints,
+                and LoRAs — add those in the LoRA section.
+                {modelSource === "civitai" && (
+                  <>
+                    <br />
+                    Paste the model's page URL — a <code>?modelVersionId=</code> in it picks that
+                    exact version, otherwise the newest one is taken.
+                  </>
+                )}
               </div>
+
+              <div className="lbl">Your downloaded models</div>
+              {extras.length === 0 && (
+                <div className="muted small">None yet.</div>
+              )}
               {extras.map((m) => (
-                <div key={m.name} className="row extra-model">
-                  <span className="muted small">
-                    {m.name} ({m.size_gb} GB)
-                  </span>
+                <div key={m.name} className="row extra-model custom-model">
+                  <div className="custom-model-info">
+                    <span className="small custom-model-name" title={m.name}>
+                      {prettyName(m.name)}
+                    </span>
+                    <span className="muted small">
+                      <span className="custom-badge">{familyLabel(m)}</span>
+                      {m.kind === "checkpoint" && <span className="custom-badge">all-in-one</span>}
+                      {m.source === "civitai" ? "CivitAI" : m.source === "huggingface" ? "HuggingFace" : "added by hand"}
+                      {" · "}
+                      {m.size_gb} GB
+                      {" · "}
+                      {m.ready ? (
+                        <span className="fit-ok">✓ Ready</span>
+                      ) : (
+                        <span className="fit-tight">needs {m.needs}</span>
+                      )}
+                    </span>
+                  </div>
+                  {!m.ready && m.family === "flux1" && (
+                    <button
+                      className="btn small"
+                      onClick={() => fetchParts(m.name)}
+                      disabled={busy !== null}
+                      title="Download FLUX.1's text encoders and VAE"
+                    >
+                      ⬇ Get parts
+                    </button>
+                  )}
                   <button
                     className="btn danger small"
                     onClick={() => removeExtra(m.name)}
+                    disabled={busy !== null}
                     title="Remove"
                   >
                     🗑
@@ -1053,30 +1257,7 @@ export default function ImageModels({ models, onChanged }: Props) {
                   {busy !== "lora" && loraStatus && (
                     <div className="muted small note te-status">{loraStatus}</div>
                   )}
-                  {loraSource === "civitai" && (
-                    <div className="row">
-                      <input
-                        type="password"
-                        value={civitaiKey}
-                        onChange={(e) => setCivitaiKey(e.target.value)}
-                        placeholder={
-                          civitaiSource === "saved"
-                            ? "API key saved — paste a new one to replace it"
-                            : civitaiSource === "env"
-                              ? "Using CIVITAI_TOKEN from the environment"
-                              : "CivitAI API key (most downloads need one)"
-                        }
-                        onKeyDown={(e) => e.key === "Enter" && saveCivitaiKey()}
-                      />
-                      <button
-                        className="btn"
-                        onClick={saveCivitaiKey}
-                        disabled={busy !== null || !civitaiKey.trim()}
-                      >
-                        Save
-                      </button>
-                    </div>
-                  )}
+                  {loraSource === "civitai" && civitaiKeyRow(setLoraStatus)}
                   <div className="muted small">
                     {loraSource === "civitai" ? (
                       <>

@@ -653,28 +653,48 @@ def flux_bundle_delete(bundle_id: str):
 
 class FluxPullRequest(BaseModel):
     repo: str
+    source: str = "huggingface"  # huggingface | civitai
+    # The model type the user picked, when the file's header can't settle it (see
+    # flux_client._FAMILY_CHOICES). Empty means auto-detect.
+    family: str | None = None
 
 
 @app.post("/api/flux/pull")
 def flux_pull(req: FluxPullRequest):
-    """Download an extra FLUX.1 UNet from any HuggingFace repo (opt-in, streams status)."""
+    """Download a FLUX or Qwen model from HuggingFace or CivitAI (streams status)."""
     if not fx.runtime_ready():
         raise HTTPException(status_code=503, detail="The image engine isn't installed.")
+    if req.source not in ("huggingface", "civitai"):
+        raise HTTPException(status_code=400, detail=f"Unknown source '{req.source}'.")
 
     def work(emit):
-        fx.pull_unet(
-            req.repo,
+        fx.pull_model(
+            req.repo, req.source, req.family,
             on_status=lambda m: emit({"type": "status", "message": m}),
             on_progress=lambda p: emit({"type": "progress", **p}),
         )
 
-    return _task("flux", f"flux-pull:{req.repo}", {"repo": req.repo}, work)
+    return _task("flux", f"flux-pull:{req.repo}",
+                 {"repo": req.repo, "source": req.source}, work)
+
+
+@app.post("/api/flux/models/{name}/parts")
+def flux_model_parts(name: str):
+    """Fetch the shared parts (FLUX.1's encoders and VAE) a downloaded model lacks."""
+    def work(emit):
+        fx.fetch_model_parts(
+            name,
+            on_status=lambda m: emit({"type": "status", "message": m}),
+            on_progress=lambda p: emit({"type": "progress", **p}),
+        )
+
+    return _task("flux", f"flux-pull:parts:{name}", {"repo": name}, work)
 
 
 @app.delete("/api/flux/models/{name}")
 def flux_delete(name: str):
     try:
-        fx.delete_unet(name)
+        fx.delete_model(name)
         return {"ok": True}
     except ValueError as exc:  # part of a bundle, or not a model file
         raise HTTPException(status_code=400, detail=str(exc))

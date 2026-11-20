@@ -403,6 +403,13 @@ export interface FluxModel {
   encoder: string;
   /** The LoRAs chained onto this transformer, in attach order. Empty when none. */
   loras: FluxLoraPick[];
+  /** Where a user-downloaded model came from; null for a catalog model. */
+  source: LoraSource | null;
+  /** "checkpoint" for an all-in-one file (transformer + encoders + VAE), else "unet". */
+  kind: "unet" | "checkpoint";
+  /** False while a downloaded model is missing parts it borrows; `needs` names them. */
+  ready: boolean;
+  needs: string | null;
 }
 
 /** An installable model: its weights, text encoder and VAE, downloaded together. */
@@ -748,19 +755,48 @@ export async function setCivitaiToken(token: string): Promise<HfTokenSource> {
   return body.source as HfTokenSource;
 }
 
-/** Download an extra FLUX UNet from a HuggingFace repo (owner/name or
- *  owner/name:file.gguf). Streams coarse progress. */
+/** The model types a user can download, for when the file's header can't settle it
+ *  (Qwen create vs. edit, FLUX.1 dev vs. Kontext). "" auto-detects. Mirrors the
+ *  backend's `_FAMILY_CHOICES` (flux_client.py). */
+export const MODEL_TYPES: { id: string; label: string }[] = [
+  { id: "", label: "Auto-detect" },
+  { id: "flux1", label: "FLUX.1 (dev / schnell / Krea)" },
+  { id: "flux1-kontext", label: "FLUX.1 Kontext" },
+  { id: "flux2-dev", label: "FLUX.2 [dev]" },
+  { id: "flux2-klein-9b", label: "FLUX.2 [klein] 9B" },
+  { id: "flux2-klein-4b", label: "FLUX.2 [klein] 4B" },
+  { id: "flux3", label: "FLUX 3 Klein" },
+  { id: "qwen", label: "Qwen-Image" },
+  { id: "qwen-edit", label: "Qwen-Image-Edit" },
+];
+
+/** Download a FLUX or Qwen model from HuggingFace (owner/name[:file]) or CivitAI (a
+ *  page URL or id). `family` is a `MODEL_TYPES` id, or "" to auto-detect. */
 export async function pullFluxModel(
   repo: string,
+  source: LoraSource,
+  family: string,
   onStatus: (message: string) => void,
   onProgress: (p: FluxProgress) => void
 ): Promise<void> {
   const res = await fetch("/api/flux/pull", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ repo }),
+    body: JSON.stringify({ repo, source, family: family || null }),
   });
   await followTask(res, fluxTaskEvents(onStatus, onProgress), "flux pull");
+}
+
+/** Fetch the shared parts (FLUX.1's encoders and VAE) a downloaded model is missing. */
+export async function fetchFluxModelParts(
+  name: string,
+  onStatus: (message: string) => void,
+  onProgress: (p: FluxProgress) => void
+): Promise<void> {
+  const res = await fetch(`/api/flux/models/${encodeURIComponent(name)}/parts`, {
+    method: "POST",
+  });
+  await followTask(res, fluxTaskEvents(onStatus, onProgress), "model parts");
 }
 
 export async function deleteFluxModel(name: string): Promise<void> {

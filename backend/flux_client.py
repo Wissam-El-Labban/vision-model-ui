@@ -625,8 +625,9 @@ def resident_models() -> dict | None:
     models = []
     for f, key in roles.items():
         role = _ROLE_OF_INPUT.get(key, "model")
-        b = cat.bundle_of_unet(f) if role == "transformer" else None
-        family = (b["family"] if b else cat.FAMILY_FLUX1) if role == "transformer" else None
+        if key == "ckpt_name" and cat.is_checkpoint(f):
+            role = "transformer"  # a downloaded all-in-one model, not a preprocessor
+        family = cat.family_of(f) if role == "transformer" else None
         models.append({
             "file": f,
             "role": role,
@@ -650,9 +651,11 @@ def weights_gb(unet: str) -> float | None:
     its file. Only the primary transformer is counted: Wan's second expert swaps in
     for the first rather than sitting beside it. None if the transformer isn't here.
     """
-    p = UNET_DIR / os.path.basename(unet or "")
+    p = cat.model_path(unet)
     if not unet or not p.is_file():
         return None
+    if cat.is_checkpoint(p.name):
+        return p.stat().st_size / 2**30  # encoders and VAE are inside the file
     b = cat.bundle_of_unet(p.name)
     total = p.stat().st_size * (0.5 if b and "fp8" in b.get("weight_dtype", "") else 1)
     names = [n.strip() for n in encoder_for(p.name).split(" + ") if n.strip()]
@@ -865,7 +868,7 @@ def _unet_node(unet: str) -> dict:
     if unet.lower().endswith(".gguf"):
         return {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet}}
     b = cat.bundle_of_unet(unet)
-    if b:
+    if b and not b.get("custom"):
         # A catalog bundle states its own dtype. FLUX.2's checkpoint is fp8mixed —
         # already quantized — so it loads as "default"; casting it again would throw
         # away the higher-precision layers the mix deliberately keeps.
@@ -874,7 +877,7 @@ def _unet_node(unet: str) -> dict:
         # A user-added model: all we have is its size. An unquantized FLUX.1
         # transformer is ~23.8 GB in bf16, which won't fit a 24 GB card alongside the
         # text encoders, so cast it on load rather than refusing it.
-        p = UNET_DIR / unet
+        p = cat.model_path(unet)
         dtype = "fp8_e4m3fn" if p.exists() and p.stat().st_size > 16e9 else "default"
     return {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": dtype}}
 
@@ -1069,6 +1072,18 @@ def _loaders(unet: str, control_scale: float | None = None) -> dict:
     `control_scale` is passed straight through to `_with_lora`; only `_control_graph`
     sets it.
     """
+    _check_custom_ready(unet)
+    if cat.is_checkpoint(unet):
+        # An all-in-one FLUX.1 checkpoint: one loader with three outputs. The builders
+        # all wire `["unet", 0]`, `["clip", 0]` and `["vae", 0]`, so those stay as
+        # stand-ins here and `_resolve_ckpt` points them at the loader's outputs just
+        # before the graph is submitted — after `_with_lora` has renamed `unet`.
+        return _with_lora(unet, {
+            "ckpt": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": unet}},
+            "unet": {"class_type": _CKPT_OUT, "out": 0},
+            "clip": {"class_type": _CKPT_OUT, "out": 1},
+            "vae": {"class_type": _CKPT_OUT, "out": 2},
+        }, control_scale)
     if cat.family_of(unet) == cat.FAMILY_FLUX2:
         b = cat.bundle_of_unet(unet)
         clip = clip_for(b)
@@ -1119,6 +1134,38 @@ def _loaders(unet: str, control_scale: float | None = None) -> dict:
         "clip": _dual_clip_node(CLIP_L, T5, "flux"),
         "vae": {"class_type": "VAELoader", "inputs": {"vae_name": FLUX1_VAE}},
     }, control_scale)
+
+
+# Stand-in node for one output of an all-in-one checkpoint's loader; see `_loaders`.
+_CKPT_OUT = "__checkpoint_output__"
+
+
+def _resolve_ckpt(graph: dict) -> dict:
+    """Point every reference to a `_CKPT_OUT` stand-in at the checkpoint loader output
+    it stands for, and drop the stand-ins. A no-op for every other graph."""
+    stand_ins = {nid: n["out"] for nid, n in graph.items()
+                 if n.get("class_type") == _CKPT_OUT}
+    if not stand_ins:
+        return graph
+    loader = next(nid for nid, n in graph.items()
+                  if n.get("class_type") == "CheckpointLoaderSimple")
+    for nid in stand_ins:
+        del graph[nid]
+    for node in graph.values():
+        for k, v in (node.get("inputs") or {}).items():
+            if isinstance(v, list) and len(v) == 2 and v[0] in stand_ins:
+                node["inputs"][k] = [loader, stand_ins[v[0]]]
+    return graph
+
+
+def _check_custom_ready(unet: str) -> None:
+    """Refuse a downloaded model whose borrowed parts aren't installed, with the fix,
+    rather than let ComfyUI fail on a missing encoder or VAE file."""
+    ok, missing = cat.custom_ready(unet)
+    if not ok:
+        raise RuntimeError(
+            f"{_label(unet)} needs {missing} to run — see Custom Models in the Image "
+            "Models panel.")
 
 
 def _sampler(g: dict, unet, latent_src, steps, seed, width, height, denoise=1.0,
@@ -1904,8 +1951,12 @@ def _keyed(prefix: str, model: str) -> str:
 
 def _graph_unet(graph: dict) -> str:
     for node in graph.values():
-        name = (node.get("inputs") or {}).get("unet_name")
+        inputs = node.get("inputs") or {}
+        name = inputs.get("unet_name")
         if isinstance(name, str):
+            return name
+        name = inputs.get("ckpt_name")
+        if isinstance(name, str) and cat.is_checkpoint(name):
             return name
     return "?"
 
@@ -2149,6 +2200,8 @@ def _patch_signature(graph: dict) -> tuple | None:
         ct, inp = node.get("class_type"), node.get("inputs", {})
         if ct in ("UNETLoader", "UnetLoaderGGUF"):
             unets.append(inp.get("unet_name", ""))
+        elif ct == "CheckpointLoaderSimple" and cat.is_checkpoint(inp.get("ckpt_name", "")):
+            unets.append(inp["ckpt_name"])
         elif ct in ("LoraLoaderModelOnly", "LoraLoader"):
             loras.append((inp.get("lora_name", ""), inp.get("strength_model")))
     return (tuple(sorted(unets)), tuple(loras)) if unets else None
@@ -2188,8 +2241,8 @@ def _make_room_for(graph: dict, on_status=None) -> None:
     prev, _last_patch = _last_patch, sig
     if prev is None or prev == sig or not _server_up():
         return
-    outgoing = sum((UNET_DIR / os.path.basename(u)).stat().st_size
-                   for u in prev[0] if (UNET_DIR / os.path.basename(u)).is_file()) / 2**30
+    outgoing = sum(cat.model_path(u).stat().st_size
+                   for u in prev[0] if cat.model_path(u).is_file()) / 2**30
     avail = _mem_available_gb()
     if avail is not None and avail < outgoing + 2:
         logging.info("Restarting FLUX before a model/LoRA swap: %.1f GiB free RAM, "
@@ -2244,6 +2297,7 @@ def _await(graph, on_progress=None, on_status=None,
     job still running fine.
     """
     _check_stop()
+    _resolve_ckpt(graph)
     _make_room_for(graph, on_status)
     client_id = uuid.uuid4().hex
     pid = _post("/prompt", {"prompt": graph, "client_id": client_id})["prompt_id"]
@@ -2639,10 +2693,17 @@ def list_unets() -> list[dict]:
     list.
     """
     out = []
-    if UNET_DIR.is_dir():
-        for p in sorted(UNET_DIR.iterdir()):
+    files = sorted(UNET_DIR.iterdir()) if UNET_DIR.is_dir() else []
+    # models/checkpoints also holds the SDPose preprocessor, so only files a download
+    # registered as all-in-one models are listed from there.
+    files += [cat.CKPT_DIR / n for n in sorted(settings.custom_models())
+              if cat.is_checkpoint(n) and (cat.CKPT_DIR / n).is_file()]
+    if files:
+        for p in files:
             if p.is_file() and p.suffix.lower() in UNET_EXTS:
                 b = cat.bundle_of_unet(p.name)
+                rec = cat.custom_record(p.name)
+                ready, needs = cat.custom_ready(p.name)
                 # Half of a model is not a model. Wan's two experts both live here, but
                 # they run together in one graph off the bundle — so listing the second
                 # would offer the user a pick that means nothing.
@@ -2654,7 +2715,9 @@ def list_unets() -> list[dict]:
                     # transformers are separate entries here and need separate names.
                     "label": _label(p.name),
                     "roles": cat.roles_of(p.name),
-                    "bundle": b["id"] if b else None,
+                    "bundle": b["id"] if b and not b.get("custom") else None,
+                    # A finetune keeps its base's group: the UI keys per-model
+                    # defaults on it ([klein]'s 8 steps).
                     "group": b.get("group") if b else None,
                     "lora_base": cat.lora_base(b),
                     # The unquantized file this one stands in for; per-file defaults
@@ -2664,6 +2727,13 @@ def list_unets() -> list[dict]:
                     "size_gb": round(p.stat().st_size / 1e9, 2),
                     "encoder": encoder_for(p.name),
                     "loras": loras_for(p.name),  # [] when nothing is attached
+                    # Downloaded models: where from, whether it is a bare transformer
+                    # or an all-in-one checkpoint, and whether the parts it borrows
+                    # are installed (`needs` names what isn't).
+                    "source": rec.get("source") if rec else None,
+                    "kind": rec.get("kind", "unet") if rec else "unet",
+                    "ready": ready,
+                    "needs": needs,
                 })
     out.sort(key=lambda m: (cat.bundle_rank(m["name"]), m["name"].lower()))
     return out
@@ -2683,7 +2753,7 @@ def _default_for(role: str) -> str:
             return name
     # No bundle can serve this role (e.g. only a user-added create model is present).
     for m in list_unets():
-        if role in m["roles"]:
+        if role in m["roles"] and m.get("ready", True):
             return m["name"]
     # Say what's actually missing. Roles are no longer all served by the same kind of
     # model: someone with FLUX installed who clicks Animate has plenty of image models
@@ -2706,7 +2776,7 @@ def _resolve_unet(model, role: str) -> str:
         return _default_for(role)
     safe = os.path.basename(str(model))
     if (safe.lower().endswith(UNET_EXTS)
-            and (UNET_DIR / safe).exists()
+            and cat.model_path(safe).exists()
             and role in cat.roles_of(safe)):
         return safe
     return _default_for(role)
@@ -2735,19 +2805,31 @@ def label(unet: str) -> str:
     return _label(unet)
 
 
-def delete_unet(name: str) -> None:
-    """Remove a user-added transformer. Catalog models are removed as a bundle
-    (`delete_bundle`) — deleting just their UNet would strand their encoder and VAE."""
+def delete_model(name: str) -> None:
+    """Remove a user-added model, its registry entry and its LoRA picks. Catalog
+    models are removed as a bundle (`delete_bundle`) — deleting just their UNet would
+    strand their encoder and VAE.
+
+    The shared FLUX.1 encoders and VAE stay: they are small next to a transformer,
+    other FLUX.1 models may be using them, and the next FLUX.1 download would only
+    fetch them again."""
     safe = os.path.basename(name or "")
     if not safe.lower().endswith(UNET_EXTS):
         raise ValueError("Not a model file.")
-    if cat.bundle_of_unet(safe):
+    b = cat.bundle_of_unet(safe)
+    if b and not b.get("custom"):
         raise ValueError("This model is part of an installed bundle — remove it in the "
                          "Models panel instead.")
-    p = UNET_DIR / safe
+    p = cat.model_path(safe)
     if not p.exists():
+        settings.delete_custom_model(safe)  # a stale record: forget it all the same
         raise FileNotFoundError(safe)
     p.unlink()
+    settings.delete_custom_model(safe)
+    settings.set_loras(safe, [])
+
+
+delete_unet = delete_model
 
 
 _REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
@@ -3061,15 +3143,98 @@ def civitai(ref, dest_dir, out_name=""):
                                     "pct": 100}), flush=True)
     print("DONE " + base, flush=True)
 
+def civitai_meta(ref):
+    # What a model version is, for the parent to vet before any bytes move: the model's
+    # type and base, and each attached file with its size and hash.
+    meta = _civitai_version(ref)
+    files = [{"name": f.get("name") or "", "type": f.get("type") or "",
+              "primary": bool(f.get("primary")),
+              "size": int(float(f.get("sizeKB") or 0) * 1024),
+              "sha256": ((f.get("hashes") or {}).get("SHA256") or "").lower(),
+              "url": f.get("downloadUrl") or ""}
+             for f in (meta.get("files") or [])]
+    model = meta.get("model") or {}
+    print(json.dumps([{"id": meta.get("id"), "version": meta.get("name") or "",
+                       "name": model.get("name") or "", "type": model.get("type") or "",
+                       "baseModel": meta.get("baseModel") or "", "files": files}]),
+          flush=True)
+
+def civitai_get(url, dest_dir, name, total, sha256=""):
+    # A checkpoint is tens of GB, so an interrupted download resumes from its .part
+    # rather than starting over, and the finished file is checked against the hash
+    # CivitAI publishes before it is put where ComfyUI will load it.
+    import hashlib  # PLC0415
+    out = os.path.join(dest_dir, name)
+    if os.path.exists(out):
+        raise RuntimeError("a model named %s already exists." % name)
+    if not os.path.isdir(dest_dir):
+        os.makedirs(dest_dir)
+    tmp = out + ".part"
+    total = int(total or 0)
+    have = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+    h = hashlib.sha256()
+    if have and sha256:
+        print("Checking the %.1f GB already downloaded…" % (have / 1e9), flush=True)
+        with open(tmp, "rb") as fh:
+            for chunk in iter(lambda: fh.read(8 << 20), b""):
+                h.update(chunk)
+    headers = {"User-Agent": "vision-model-ui"}
+    if CIVITAI_TOKEN:
+        headers["Authorization"] = "Bearer " + CIVITAI_TOKEN
+    if have:
+        headers["Range"] = "bytes=%d-" % have
+    print("Downloading %s from CivitAI%s…" % (name, " (resuming)" if have else ""),
+          flush=True)
+    r = urllib.request.urlopen(urllib.request.Request(url, headers=headers))
+    with r:
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        if "text/html" in ctype:
+            raise RuntimeError(
+                "CivitAI returned its login page instead of the file. That model "
+                "needs an API key — add one in the Image Models panel (civitai.com > "
+                "Account settings > API Keys).")
+        if have and r.status != 206:
+            # The server ignored the range: start over rather than append a second copy.
+            have = 0
+            h = hashlib.sha256()
+        mode = "ab" if have else "wb"
+        if not total:
+            total = have + int(r.headers.get("Content-Length") or 0)
+        done = have
+        last = 0.0
+        with open(tmp, mode) as fh:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                h.update(chunk)
+                done += len(chunk)
+                if time.time() - last > 0.5:
+                    print("PROGRESS " + json.dumps(
+                        {"file": name, "done": done, "total": total,
+                         "pct": min(100 * done // total, 99) if total else 0}), flush=True)
+                    last = time.time()
+    if sha256 and h.hexdigest().lower() != sha256.lower():
+        os.remove(tmp)
+        raise RuntimeError("the download of %s was corrupted (its SHA256 doesn't match "
+                           "CivitAI's). Try again." % name)
+    os.replace(tmp, out)
+    size = os.path.getsize(out)
+    print("PROGRESS " + json.dumps({"file": name, "done": size, "total": size,
+                                    "pct": 100}), flush=True)
+    print("DONE " + name, flush=True)
+
 try:
     {"whoami": whoami, "probe": probe, "listing": listing, "inspect": inspect,
-     "fetch": fetch, "civitai": civitai}[sys.argv[1]](*sys.argv[2:])
+     "fetch": fetch, "civitai": civitai, "civitai_meta": civitai_meta,
+     "civitai_get": civitai_get}[sys.argv[1]](*sys.argv[2:])
 except HTTPError as e:
-    if sys.argv[1] == "civitai":
+    if sys.argv[1].startswith("civitai"):
         if e.code in (401, 403):
-            print("ERROR: CivitAI refused that download. Most adapters there need an "
-                  "API key — add one in the Models panel, and check the key hasn't "
-                  "expired.", flush=True)
+            print("ERROR: CivitAI refused that download. Most files there need an "
+                  "API key — add one in the Image Models panel, and check the key "
+                  "hasn't expired.", flush=True)
         elif e.code in (400, 404):
             # 400 is what a malformed id gets, 404 a well-formed one that doesn't
             # exist. Same cause from where the user is standing: wrong number.
@@ -3108,13 +3273,18 @@ except Exception as e:
     elif name == "EntryNotFoundError":
         print("ERROR: %s has no file named '%s'." % (repo, sys.argv[3] if len(sys.argv) > 3
                                                      else "?"), flush=True)
+    elif name == "RuntimeError":
+        # Raised by this script itself, already worded for the user.
+        print("ERROR: %s" % e, flush=True)
+    elif name == "URLError" and sys.argv[1].startswith("civitai"):
+        print("ERROR: Could not reach civitai.com — check the connection.", flush=True)
     elif name in ("LocalEntryNotFoundError", "ConnectionError", "URLError"):
         print("ERROR: Could not reach huggingface.co — check the connection.", flush=True)
     else:
         print("ERROR: %s while fetching from %s: %s" % (name, repo, e), flush=True)
     sys.exit(1)
 except URLError as e:
-    host = "civitai.com" if sys.argv[1] == "civitai" else "huggingface.co"
+    host = "civitai.com" if sys.argv[1].startswith("civitai") else "huggingface.co"
     print("ERROR: could not reach %s (%s)" % (host, e), flush=True); sys.exit(1)
 except Exception as e:
     # huggingface_hub raises its own requests-based errors (GatedRepoError and the like),
@@ -3148,7 +3318,7 @@ def _run_child(args: list[str], on_status=None, on_progress=None, token=None) ->
     # `token` is an unsaved one being validated; otherwise use whatever is configured
     # (the saved token, else one from the environment). Resolved before the scrub below,
     # which only touches the child's copy of the environment.
-    tok = "" if mode == "civitai" else (token or settings.hf_token()).strip()
+    tok = "" if mode.startswith("civitai") else (token or settings.hf_token()).strip()
 
     env = {**os.environ}
     env.pop("HF_HUB_OFFLINE", None)
@@ -3169,7 +3339,7 @@ def _run_child(args: list[str], on_status=None, on_progress=None, token=None) ->
     # it, so an HF download never carries it either.
     for var in settings.CIVITAI_ENV_VARS:
         env.pop(var, None)
-    if mode == "civitai":
+    if mode.startswith("civitai"):
         civitai = settings.civitai_token().strip()
         if civitai:
             env["CIVITAI_TOKEN"] = civitai
@@ -3229,62 +3399,339 @@ def _json_line(lines: list[str]) -> list:
     raise RuntimeError("HuggingFace returned nothing usable. Check the repo id.")
 
 
-def pull_unet(repo: str, on_status=None, on_progress=None) -> None:
-    """Download an extra FLUX UNet from a HuggingFace repo (opt-in, streams status).
+# --------------------------------------------------------------------------- #
+# Downloaded models: detect what a file is, then fetch it from HuggingFace or CivitAI
+# --------------------------------------------------------------------------- #
+# What a user can add, by the family override the UI offers. Each maps to (family,
+# catalog base bundle or None, edit-capable). The base is the parent bundle whose
+# encoder and VAE the finetune borrows; for Qwen it is settled at download time from
+# whichever Qwen release is installed.
+_FAMILY_CHOICES = {
+    "flux1": (cat.FAMILY_FLUX1, None, False),
+    "flux1-kontext": (cat.FAMILY_FLUX1, None, True),
+    "flux2-dev": (cat.FAMILY_FLUX2, "flux2-dev-bfl", True),
+    "flux2-klein-9b": (cat.FAMILY_FLUX2, "flux2-klein-9b", True),
+    "flux2-klein-4b": (cat.FAMILY_FLUX2, "flux2-klein-4b", True),
+    "flux3": (cat.FAMILY_FLUX3, "flux3-klein", True),
+    "qwen": (cat.FAMILY_QWEN, "qwen", False),
+    "qwen-edit": (cat.FAMILY_QWEN, "qwen", True),
+}
 
-    A bare `owner/repo` auto-picks the transformer; `owner/repo:file` names it outright.
-    Either way a safetensors checkpoint is checked against its header before the bytes
-    are spent, so a LoRA or VAE can't land in the UNet dir and be loaded as a model.
+SUPPORTED_MODELS = ("FLUX.1 (dev / schnell / Krea / Kontext finetunes), FLUX.2 [dev] "
+                    "and [klein], FLUX 3 Klein, and Qwen-Image / Qwen-Image-Edit")
 
-    These are extras, and they run on FLUX.1's encoders (see `flux_catalog.family_of`)
-    — so that bundle has to be installed for them to load.
+# Transformer-block depth by FLUX.2 base, (double, single) — read off the catalog's own
+# files. Tensor names survive quantization and finetuning, so this is what a finetune
+# of each reports too.
+_FLUX2_DEPTHS = {(8, 48): "flux2-dev", (8, 24): "flux2-klein-9b", (5, 20): "flux2-klein-4b"}
+
+_DOUBLE_RE = re.compile(r"(?:^|\.)(?:double_blocks|transformer_blocks)\.(\d+)\.")
+_SINGLE_RE = re.compile(r"(?:^|\.)(?:single_blocks|single_transformer_blocks)\.(\d+)\.")
+# The prefixes a transformer's tensors carry inside an all-in-one or ComfyUI-saved file.
+_DIFFUSION_PREFIXES = ("model.diffusion_model.", "diffusion_model.")
+# Civitai `baseModel` strings that mean Stable Diffusion in one of its forms — refused
+# before downloading anything.
+_SD_BASES = ("sd ", "sd1", "sd2", "sd3", "sdxl", "pony", "illustrious", "noobai",
+             "playground", "svd", "stable cascade", "hunyuan", "aura", "kolors",
+             # Other architectures entirely: video models and image models this app
+             # has no graph for.
+             "wan", "ltx", "mochi", "cogvideo", "hidream", "lumina", "chroma")
+
+
+def _depth(keys) -> tuple[int, int]:
+    d = s = 0
+    for k in keys:
+        m = _DOUBLE_RE.search(k)
+        if m:
+            d = max(d, int(m.group(1)) + 1)
+        m = _SINGLE_RE.search(k)
+        if m:
+            s = max(s, int(m.group(1)) + 1)
+    return d, s
+
+
+def _sniff(keys: list[str]) -> tuple[str | None, str | None, str]:
+    """(choice key from `_FAMILY_CHOICES` or None, a note, kind) for a file's tensor
+    names. Raises ValueError for a file that is something we can't run at all.
+
+    The header decides, not the filename or a site's label: the same names are
+    reused across every FLUX, and a CivitAI `baseModel` is whatever the uploader typed.
+    `None` means "a transformer, but not one these rules recognise" — the caller then
+    falls back to the family the user picked.
     """
-    repo_id, filename = _parse_repo(repo)
+    lowered = [k.lower() for k in keys]
+    if any("lora" in k for k in lowered):
+        raise ValueError("it's a LoRA adapter, not a model — add it in the LoRA section "
+                         "instead")
+    if any(k.startswith(("model.diffusion_model.input_blocks.", "conditioner.embedders.",
+                         "cond_stage_model.")) for k in lowered):
+        raise ValueError("it's a Stable Diffusion (SD 1.5 / SDXL / Pony / Illustrious) "
+                         f"checkpoint. Supported here: {SUPPORTED_MODELS}")
+    if any("patch_embedding" in k for k in lowered) and any(
+            re.search(r"(?:^|\.)blocks\.\d+\.self_attn\.", k) for k in lowered):
+        raise ValueError("it's a Wan video model, which can't be added here. "
+                         f"Supported: {SUPPORTED_MODELS}")
+    has_te = any(k.startswith(("text_encoders.", "text_encoder.")) for k in lowered)
+    has_vae = any(k.startswith(("vae.", "first_stage_model.")) for k in lowered)
+    body = []
+    for k in keys:
+        for pre in _DIFFUSION_PREFIXES:
+            if k.startswith(pre):
+                k = k[len(pre):]
+                break
+        else:
+            if k.startswith(("text_encoders.", "text_encoder.", "vae.", "first_stage_model.")):
+                continue
+        body.append(k)
+    if not any(_DOUBLE_RE.search(k) or _SINGLE_RE.search(k) for k in body):
+        if any(k.startswith(("encoder.", "decoder.")) for k in body):
+            raise ValueError("it's a VAE, not a model")
+        if any(k.startswith(("model.layers.", "encoder.block.")) for k in body):
+            raise ValueError("it's a text encoder, not a model")
+        return None, None, "unet"
+    kind = "unet"
+    if any(".txt_mode_blocks." in f".{k}" or ".content_mode_blocks." in f".{k}"
+           for k in body):
+        return "flux3", None, kind
+    if any(re.search(r"transformer_blocks\.\d+\.img_mod\.", k) for k in body):
+        return "qwen", None, kind
+    depth = _depth(body)
+    if any(k.startswith("double_stream_modulation_img") for k in body):
+        hit = _FLUX2_DEPTHS.get(depth)
+        if hit:
+            return hit, None, kind
+        return None, (f"a FLUX.2 model of a size ({depth[0]}/{depth[1]} blocks) that "
+                      "matches none of [dev], [klein] 9B or [klein] 4B"), kind
+    if has_te and has_vae:
+        kind = "checkpoint"  # loads whole through CheckpointLoaderSimple
+    return "flux1", None, kind
+
+
+def _file_keys(path: Path) -> list[str]:
+    """Every tensor name in a downloaded file, safetensors or GGUF."""
+    if path.suffix.lower() == ".gguf":
+        out = _gguf_header(path, "*")
+        if not out:
+            raise ValueError("it isn't a readable GGUF file")
+        return list(out[1])
+    header = _safetensors_header(path)
+    if header is None:
+        raise ValueError("it isn't a readable safetensors file")
+    return [k for k in header if k != "__metadata__"]
+
+
+def _qwen_base() -> str:
+    """The Qwen release a Qwen finetune borrows from: the installed one, newest first."""
+    for bid in ("qwen-image-2512", "qwen-image"):
+        if cat._base_build(bid):
+            return bid
+    return "qwen-image-2512"
+
+
+def _decide(name: str, sniffed: str | None, note: str | None, choice: str | None,
+            say) -> tuple[str, str | None, list[str]]:
+    """(family, base bundle id, roles) from what the header said and what the user
+    picked. The header wins wherever it is sure; the pick fills in what it can't see
+    (Qwen create vs edit, FLUX.1 dev vs Kontext, an unrecognised layout)."""
+    if choice and choice not in _FAMILY_CHOICES:
+        raise ValueError(f"Unknown model type '{choice}'.")
+    key = sniffed
+    if key is None:
+        if not choice:
+            why = f"it looks like {note}" if note else "its layout isn't one this app knows"
+            raise ValueError(f"Couldn't tell what kind of model {name} is — {why}. "
+                             f"Supported: {SUPPORTED_MODELS}. If you know which it is, "
+                             "pick it under Model type and add it again.")
+        key = choice
+    elif choice and _FAMILY_CHOICES[choice][0] != _FAMILY_CHOICES[key][0]:
+        say(f"{name} is a {cat.FAMILY_LABELS[_FAMILY_CHOICES[key][0]]} model by its "
+            "contents — using that rather than the type picked.")
+    elif choice:
+        key = choice  # same family: the pick settles edit-vs-create
+    family, base, edits = _FAMILY_CHOICES[key]
+    lower = name.lower()
+    if family == cat.FAMILY_QWEN:
+        if not choice or _FAMILY_CHOICES[choice][0] != cat.FAMILY_QWEN:
+            edits = "edit" in lower
+        base = _qwen_base()
+        roles = [ROLE_CREATE, ROLE_EDIT] if edits else [ROLE_CREATE]
+    elif family == cat.FAMILY_FLUX1:
+        if not choice or _FAMILY_CHOICES[choice][0] != cat.FAMILY_FLUX1:
+            edits = "kontext" in lower
+        roles = [ROLE_EDIT] if edits else [ROLE_CREATE]
+    else:
+        roles = list(cat.get(base)["roles"])
+    return family, base, roles
+
+
+def _fetch_flux1_shared(say, on_progress) -> None:
+    """Download FLUX.1's encoders and VAE if any are missing — once, for every FLUX.1
+    model the user adds."""
+    missing = [f for f in cat.FLUX1_SHARED if not cat.file_path(f).exists()]
+    if not missing:
+        return
+    say("This FLUX.1 model needs FLUX.1's text encoders and VAE — downloading them "
+        f"(~{cat.FLUX1_SHARED_GB:.0f} GB, once).")
+    if cat.free_gb() < cat.FLUX1_SHARED_GB + 2:
+        raise RuntimeError(f"Not enough disk space for FLUX.1's encoders and VAE "
+                           f"(~{cat.FLUX1_SHARED_GB:.0f} GB).")
+    for repo, path, key in missing:
+        _run_child(["fetch", repo, path, str(cat.dest_dir(key))], say,
+                   on_progress=on_progress)
+
+
+def _register(name: str, path: Path, sniffed, note, kind, choice, source, ref,
+              say, on_progress) -> None:
+    """Vet a downloaded file, move it where it loads from, and record what it is."""
+    family, base, roles = _decide(name, sniffed, note, choice, say)
+    if kind == "checkpoint" and family != cat.FAMILY_FLUX1:
+        kind = "unet"  # UNETLoader takes just the transformer out of an all-in-one file
+    dest_dir = cat.CKPT_DIR if kind == "checkpoint" else UNET_DIR
+    if path.parent != dest_dir:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        if (dest_dir / name).exists():
+            path.unlink(missing_ok=True)
+            raise RuntimeError(f"A model named {name} already exists.")
+        os.replace(path, dest_dir / name)
+    settings.set_custom_model(name, {
+        "family": family, "kind": kind, "roles": roles, "source": source, "ref": ref,
+        "base_bundle": base,
+    })
+    if family == cat.FAMILY_FLUX1 and kind != "checkpoint":
+        _fetch_flux1_shared(say, on_progress)
+    label = cat.FAMILY_LABELS.get(family, family)
+    ok, needs = cat.custom_ready(name)
+    if ok:
+        say(f"✓ Added {name} ({label}) — pick it from the model menu.")
+    else:
+        say(f"✓ Downloaded {name} ({label}). It runs on {needs}'s encoder and VAE — "
+            "install that above to use it.")
+
+
+def _check_new_name(name: str) -> None:
+    if cat._catalog_bundle(name):
+        raise ValueError(f"{name} is one of the listed models — install it from the "
+                         "list above instead.")
+    if (UNET_DIR / name).exists() or (cat.CKPT_DIR / name).exists():
+        raise ValueError(f"A model named {name} is already installed.")
+
+
+def pull_model(ref: str, source: str = "huggingface", family: str | None = None,
+               on_status=None, on_progress=None) -> None:
+    """Download a FLUX or Qwen model from HuggingFace or CivitAI and register it.
+
+    HuggingFace takes `owner/repo` (auto-picks the transformer), `owner/repo:file` or
+    `owner/repo/path/file`; CivitAI takes a page URL, a download URL, an AIR or an id.
+
+    Where the header can be read before downloading (a safetensors file on a non-Xet
+    HF repo), anything unusable is refused before the bytes are spent. Either way the
+    file on disk is read afterwards, and that verdict is what's recorded.
+    """
     if not runtime_ready():
         raise RuntimeError("The image engine isn't installed. Re-run ./run.sh.")
-    UNET_DIR.mkdir(parents=True, exist_ok=True)
+    family = family or None
     say = on_status or (lambda _msg: None)
+    UNET_DIR.mkdir(parents=True, exist_ok=True)
 
+    if source == "civitai":
+        name, ref_out = _pull_civitai(ref, family, say, on_progress)
+    elif source == "huggingface":
+        name, ref_out = _pull_hf(ref, family, say, on_progress)
+    else:
+        raise ValueError(f"Unknown source '{source}'.")
+
+    path = UNET_DIR / name
+    try:
+        sniffed, note, kind = _sniff(_file_keys(path))
+        _register(name, path, sniffed, note, kind, family, source, ref_out, say,
+                  on_progress)
+    except ValueError as e:
+        if not settings.get_custom_model(name):
+            path.unlink(missing_ok=True)  # don't leave a file we refused to load
+        raise RuntimeError(f"{name} can't be used — {e}") from None
+
+
+def _pull_hf(ref: str, family, say, on_progress) -> tuple[str, str]:
+    repo_id, filename = _parse_repo(ref)
     say(f"Resolving {repo_id}…")
     if not filename:
         filename = _pick_unet(_json_line(_run_child(["probe", repo_id])), repo_id)
         say(f"Selected {os.path.basename(filename)}.")
-
-    def _vet(keys):
-        reason = _reject_reason(keys)
-        if reason:
-            raise RuntimeError(
-                f"{os.path.basename(filename)} can't be used — {reason}. "
-                "Pass owner/repo:file to name the UNet yourself."
-            )
-        if not _looks_like_unet(keys):
-            say(f"{os.path.basename(filename)} doesn't look like a FLUX UNet — loading anyway.")
-
-    is_st = filename.lower().endswith((".safetensors", ".sft"))
-    checked = False
-    if is_st:
-        say(f"Checking {os.path.basename(filename)}…")
+    name = os.path.basename(filename)
+    _check_new_name(name)
+    if filename.lower().endswith((".safetensors", ".sft")):
+        say(f"Checking {name}…")
         try:
-            _vet(_json_line(_run_child(["inspect", repo_id, filename])))
-            checked = True
+            keys = _json_line(_run_child(["inspect", repo_id, filename]))
         except RuntimeError as e:
             # A Xet-backed repo can't serve a header-only ranged read (it 403s), so the
-            # pre-download check is impossible there — vet the file once it's on disk
-            # instead. Any other failure is a real problem: surface it.
+            # check waits until the file is on disk. Anything else is a real problem.
             if "gated" not in str(e).lower() and "403" not in str(e):
                 raise
-
+        else:
+            try:
+                sniffed, note, _kind = _sniff(keys)
+                fam, base, _roles = _decide(name, sniffed, note, family, lambda _m: None)
+            except ValueError as e:
+                raise RuntimeError(f"{name} can't be used — {e}") from None
+            if base and fam != cat.FAMILY_QWEN and not cat._base_build(base):
+                raise RuntimeError(
+                    f"{name} is a finetune of {cat.get(base)['label']}, which isn't "
+                    "installed — install it above first; this model uses its encoder "
+                    "and VAE.")
     _run_child(["fetch", repo_id, filename, str(UNET_DIR)], say, on_progress=on_progress)
+    return name, f"{repo_id}:{filename}"
 
-    if is_st and not checked:
-        dest = UNET_DIR / os.path.basename(filename)
-        try:
-            header, _ = _st_header(dest)
-            _vet([k for k in header if k != "__metadata__"])
-        except RuntimeError:
-            dest.unlink(missing_ok=True)  # don't leave a rejected file behind to load
-            raise
-    say("Download complete.")
+
+def _pull_civitai(ref: str, family, say, on_progress) -> tuple[str, str]:
+    version = _parse_civitai(ref)
+    say(f"Resolving CivitAI {version}…")
+    meta = _json_line(_run_child(["civitai_meta", version]))[0]
+    mtype = (meta.get("type") or "").lower()
+    if mtype in ("lora", "locon", "dora", "lycoris"):
+        raise RuntimeError(f"{meta.get('name')} is a LoRA, not a model — add it in the "
+                           "LoRA section instead.")
+    if mtype and mtype != "checkpoint":
+        raise RuntimeError(f"{meta.get('name')} is a CivitAI {meta.get('type')}, not a "
+                           "model checkpoint.")
+    base = (meta.get("baseModel") or "").strip()
+    if base.lower().startswith(_SD_BASES):
+        raise RuntimeError(f"{meta.get('name')} is built on {base}, which this app "
+                           f"can't run. Supported here: {SUPPORTED_MODELS}.")
+    files = [f for f in meta.get("files") or []
+             if f["name"].lower().endswith(UNET_EXTS) and f["type"] in ("Model", "Pruned Model", "")]
+    if not files:
+        raise RuntimeError("That CivitAI version has no .safetensors or .gguf model file.")
+    pick = ([f for f in files if f["primary"]] or files)[0]
+    name = os.path.basename(pick["name"])
+    _check_new_name(name)
+    say(f"Found {meta.get('name')} ({meta.get('version') or '?'}), built on "
+        f"{base or 'an unstated base'} — {pick['size'] / 1e9:.1f} GB.")
+    part = UNET_DIR / (name + ".part")
+    have = part.stat().st_size if part.exists() else 0
+    if pick["size"] and cat.free_gb() < (pick["size"] - have) / 1e9 + 2:
+        raise RuntimeError(f"Not enough disk space for {name} "
+                           f"({pick['size'] / 1e9:.1f} GB, {cat.free_gb():.0f} GB free).")
+    url = pick["url"] or f"https://civitai.com/api/download/models/{meta.get('id')}"
+    _run_child(["civitai_get", url, str(UNET_DIR), name, str(pick["size"]),
+                pick["sha256"]], say, on_progress=on_progress)
+    return name, f"civitai:{meta.get('id')}"
+
+
+def fetch_model_parts(name: str, on_status=None, on_progress=None) -> None:
+    """Fetch the shared FLUX.1 encoders and VAE a downloaded FLUX.1 model is missing
+    (deleted since, or the first download was interrupted before reaching them)."""
+    rec = cat.custom_record(name)
+    if not rec or rec.get("family") != cat.FAMILY_FLUX1:
+        raise ValueError("Only downloaded FLUX.1 models have parts to fetch.")
+    say = on_status or (lambda _m: None)
+    _fetch_flux1_shared(say, on_progress)
+    say("✓ FLUX.1's encoders and VAE are installed.")
+
+
+# Kept for anything still calling the old name: an HF-only, auto-detected pull.
+def pull_unet(repo: str, on_status=None, on_progress=None) -> None:
+    pull_model(repo, "huggingface", None, on_status, on_progress)
 
 
 # --------------------------------------------------------------------------- #
@@ -3587,7 +4034,12 @@ def clip_for(bundle: dict) -> str:
     An override that's been deleted off disk falls back to the default rather than
     failing the graph.
     """
-    chosen = settings.text_encoders().get(bundle["id"], "")
+    picks = settings.text_encoders()
+    chosen = picks.get(bundle["id"], "")
+    if not chosen and bundle.get("custom"):
+        # A downloaded finetune runs on its base's encoder, so the base's pick
+        # applies to it too.
+        chosen = picks.get(bundle.get("base_build") or "", "")
     if chosen and (cat.TE_DIR / os.path.basename(chosen)).exists():
         return os.path.basename(chosen)
     return bundle["clip"]
@@ -3764,7 +4216,7 @@ def _encoder_width(name: str) -> int | None:
 def _unet_width(unet: str) -> int | None:
     """A transformer's hidden width, off its own header — the number both kinds of
     add-on have to match."""
-    path = UNET_DIR / os.path.basename(unet or "")
+    path = cat.model_path(unet)
     if not path.exists():
         return None
     if path.suffix.lower() == ".gguf":
@@ -3823,7 +4275,7 @@ def _block_depth(keys) -> tuple[int, int] | None:
 
 
 def _unet_blocks(unet: str) -> tuple[int, int] | None:
-    path = UNET_DIR / os.path.basename(unet or "")
+    path = cat.model_path(unet)
     if not path.exists():
         return None
     if path.suffix.lower() == ".gguf":
@@ -4157,7 +4609,7 @@ def set_loras(model: str, picks: list[dict]) -> None:
     """Replace the set of LoRAs attached to one transformer. An empty list detaches
     everything."""
     target = os.path.basename(model or "")
-    if not target or not (UNET_DIR / target).exists():
+    if not target or not cat.model_path(target).exists():
         raise ValueError(f"'{target}' isn't an installed model.")
     if picks and not _takes_lora(target):
         raise ValueError(f"{label(target)} doesn't take a LoRA adapter.")

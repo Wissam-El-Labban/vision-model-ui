@@ -257,3 +257,54 @@ def set_embed_model(name: str) -> None:
         else:
             data.pop("embed_model", None)
         _write(data)
+
+
+def custom_models() -> dict:
+    """Models the user downloaded themselves: {filename: record}.
+
+    A file in the model folders says nothing about what it is, so `pull_model` reads
+    its header once and writes the answer here. A record holds `family`, `kind`
+    ("unet" for a bare transformer, "checkpoint" for an all-in-one file), `roles`,
+    `source` ("huggingface" or "civitai"), `ref` (what the user pasted), and
+    `base_bundle`, the catalog bundle whose encoder and VAE it borrows (None for
+    FLUX.1, whose shared parts aren't a bundle).
+
+    Cached against the file's mtime: the catalog consults this on every model lookup,
+    and a graph build makes dozens of them.
+    """
+    try:
+        st = SETTINGS_PATH.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        return {}
+    if _CUSTOM_CACHE.get("stamp") != stamp:
+        _CUSTOM_CACHE["models"] = _read().get("custom_models") or {}
+        _CUSTOM_CACHE["stamp"] = stamp
+    return _CUSTOM_CACHE["models"]
+
+
+_CUSTOM_CACHE: dict = {}
+
+
+def get_custom_model(name: str) -> dict | None:
+    return custom_models().get(name)
+
+
+def set_custom_model(name: str, record: dict) -> None:
+    with _LOCK:
+        data = _read()
+        all_models = data.get("custom_models") or {}
+        all_models[name] = record
+        data["custom_models"] = all_models
+        _write(data)
+        _CUSTOM_CACHE.clear()
+
+
+def delete_custom_model(name: str) -> None:
+    with _LOCK:
+        data = _read()
+        all_models = data.get("custom_models") or {}
+        if all_models.pop(name, None) is not None:
+            data["custom_models"] = all_models
+            _write(data)
+            _CUSTOM_CACHE.clear()

@@ -243,6 +243,11 @@ export default function Composer({
   // Bundled models carry a real label ("FLUX.2 [klein] 9B — …"); for a user-added
   // one the label *is* the filename, so keep stripping the extension.
   const prettyFlux = (name: string) => name.replace(/\.(gguf|safetensors|sft)$/i, "");
+  // Downloaded models (no catalog bundle) are marked so they read apart from the
+  // catalog's, and one still missing parts it borrows says so before it's picked.
+  const modelName = (m: FluxModel) =>
+    prettyFlux(m.label) +
+    (m.bundle === null ? (m.ready === false ? " (custom — needs setup)" : " (custom)") : "");
   // Picking a model explicitly retunes it to that model's own defaults — steps
   // and guidance both vary by model (see `stepsFor`/`guidanceFor`), and a seed
   // hand-tuned for one model's output isn't meaningful for another's.
@@ -950,7 +955,7 @@ export default function Composer({
                             onClick={() => pickFlux(m)}
                           >
                             <span className="flux-radio">{activeFlux === m.name ? "●" : "○"}</span>
-                            {prettyFlux(m.label)}
+                            {modelName(m)}
                           </button>
                           <span className="flux-model-size">{m.size_gb} GB</span>
                         </li>
@@ -1146,7 +1151,7 @@ export default function Composer({
                             onClick={() => setAgentImageModel(m.name)}
                           >
                             <span className="flux-radio">{activeAgentImage === m.name ? "●" : "○"}</span>
-                            {prettyFlux(m.label)}
+                            {modelName(m)}
                           </button>
                           <span className="flux-model-size">{m.size_gb} GB</span>
                         </li>
@@ -1181,7 +1186,7 @@ export default function Composer({
                                 onClick={() => setAgentVideoModel(m.name)}
                               >
                                 <span className="flux-radio">{activeAgentVideo === m.name ? "●" : "○"}</span>
-                                {prettyFlux(m.label)}
+                                {modelName(m)}
                               </button>
                               <span className="flux-model-size">{m.size_gb} GB</span>
                             </li>
@@ -1337,11 +1342,24 @@ export default function Composer({
                   if (m) pickFlux(m);
                 }}
               >
-                {roleModels.map((m) => (
-                  <option key={m.name} value={m.name}>
-                    {prettyFlux(m.label)}
-                  </option>
-                ))}
+                {roleModels
+                  .filter((m) => m.bundle !== null)
+                  .map((m) => (
+                    <option key={m.name} value={m.name}>
+                      {modelName(m)}
+                    </option>
+                  ))}
+                {roleModels.some((m) => m.bundle === null) && (
+                  <optgroup label="Custom">
+                    {roleModels
+                      .filter((m) => m.bundle === null)
+                      .map((m) => (
+                        <option key={m.name} value={m.name}>
+                          {modelName(m)}
+                        </option>
+                      ))}
+                  </optgroup>
+                )}
               </select>
             ) : (
               <span className="flux-engine">no model</span>
@@ -1403,7 +1421,7 @@ export default function Composer({
             >
               {agentImageChoices.map((m) => (
                 <option key={m.name} value={m.name}>
-                  {prettyFlux(m.label)}
+                  {modelName(m)}
                 </option>
               ))}
             </select>
@@ -1425,7 +1443,7 @@ export default function Composer({
             >
               {agentVideoChoices.map((m) => (
                 <option key={m.name} value={m.name}>
-                  {prettyFlux(m.label)}
+                  {modelName(m)}
                 </option>
               ))}
             </select>
