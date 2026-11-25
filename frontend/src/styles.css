@@ -1994,6 +1994,8 @@ button.res-meter.open {
 /* ---------- Composer ---------- */
 .composer {
   position: relative; /* anchors the drop hint */
+  z-index: 20; /* its popovers go over the chat */
+  container: composer / inline-size;
   border-top: 1px solid var(--border);
   padding: 14px 22px;
   background: var(--panel);
@@ -2018,19 +2020,194 @@ button.res-meter.open {
   white-space: nowrap;
 }
 
-.composer-row {
-  display: flex;
-  gap: 8px;
-  align-items: flex-end;
+/* The prompt card: attachments, the prompt at full width, controls underneath.
+   No overflow:hidden — the toolbar's popovers open upward out of it. */
+.composer-box {
+  position: relative;
   max-width: 1000px;
   margin: 0 auto;
+  padding: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  cursor: text;
+  transition: border-color 0.15s, box-shadow 0.15s;
 }
 
-.composer-row textarea {
-  flex: 1;
-  max-height: 160px;
-  min-height: 42px;
-  line-height: 1.4;
+.composer-box:has(.prompt-grow textarea:focus) {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.composer-box .thumbs {
+  padding: 2px 4px 0;
+}
+
+/* Auto-growing prompt. An invisible copy of the text shares the textarea's grid
+   cell, so the cell is as tall as the text. Measuring scrollHeight in JS would
+   mean collapsing the box on every keystroke, which scrolls the chat above it.
+   The two must keep identical text metrics. */
+.prompt-grow {
+  display: grid;
+}
+
+.prompt-grow > textarea,
+.prompt-grow::after {
+  grid-area: 1 / 1;
+  min-width: 0;
+  min-height: 56px;
+  max-height: min(260px, 35vh);
+  padding: 4px 8px 8px;
+  border: none;
+  font: inherit;
+  font-size: 15px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.prompt-grow::after {
+  /* The space gives a trailing newline a line to sit on. */
+  content: attr(data-value) " ";
+  visibility: hidden;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.prompt-grow > textarea {
+  width: 100%;
+  background: transparent;
+  resize: none;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+.composer-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+.composer-tools,
+.composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.composer-actions {
+  gap: 8px;
+  margin-left: auto;
+}
+
+.composer-tools > .btn.icon,
+.composer-tools > .sys-control > .btn.icon {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-color: transparent;
+  border-radius: 10px;
+  font-size: 16px;
+}
+
+.composer-tools > .btn:hover:not(:disabled),
+.composer-tools > .sys-control > .btn:hover:not(:disabled) {
+  background: var(--border);
+}
+
+.composer-toolbar .btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.composer-actions .btn.send {
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 50%;
+}
+
+.composer-actions .btn.stop {
+  flex-shrink: 0;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+}
+
+.composer-actions .model-control select,
+.composer-actions .model-control input {
+  height: 34px;
+  padding: 0 10px;
+  min-width: 0;
+  background: var(--panel);
+  border-radius: 10px;
+  font-size: 13px;
+  text-overflow: ellipsis;
+}
+
+.composer-tools .system-popover {
+  cursor: default;
+  max-height: calc(100vh - 140px);
+  overflow-y: auto;
+}
+
+@media (max-width: 700px) {
+  .composer {
+    padding: 10px;
+  }
+}
+
+/* By the composer's own width, not the window's: the sidebar can take half of it. */
+@container composer (max-width: 700px) {
+  .composer-tools {
+    flex-wrap: wrap;
+  }
+  .composer-modes .mode-tab {
+    padding-inline: 10px;
+  }
+  .composer-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .composer-actions .model-control {
+    flex: 1 1 120px;
+  }
+  .composer-actions .model-control select,
+  .composer-actions .model-control input {
+    flex: 1;
+    width: 0;
+    max-width: none;
+  }
+  /* Popovers hang off the card instead of their button, so none runs off-screen. */
+  .composer-tools .sys-control {
+    position: static;
+  }
+  .composer-tools .system-popover {
+    left: 0;
+    right: 0;
+    width: auto;
+    max-width: none;
+  }
+}
+
+/* Analyze/Generate/Agent and the workflow tabs, on the card's column. */
+.composer-modes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  max-width: 1000px;
+  margin: 0 auto 10px;
+}
+
+.composer-modes:empty {
+  display: none;
 }
 
 .btn.send {
@@ -2346,12 +2523,12 @@ button.res-meter.open {
   display: flex;
   align-items: center;
   gap: 4px;
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 /* Wide enough for a full Ollama name ("huihui_ai/Qwen3.8-abliterated:27b") —
    the namespace and the tag are what tell two picks apart. Capped so a very long
-   name can't squeeze the textarea away on a narrow window. */
+   name can't crowd the toolbar. */
 .model-control select,
 .model-control input {
   max-width: min(420px, 40vw);
@@ -2362,8 +2539,9 @@ button.res-meter.open {
   display: inline-flex;
   gap: 2px;
   padding: 3px;
-  margin: 0 auto 10px;
-  max-width: 1000px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
   background: var(--panel-2);
   border: 1px solid var(--border);
   border-radius: 999px;
@@ -2371,6 +2549,8 @@ button.res-meter.open {
 }
 
 .mode-tab {
+  flex-shrink: 0;
+  white-space: nowrap;
   border: none;
   background: transparent;
   color: var(--muted);
@@ -2388,7 +2568,6 @@ button.res-meter.open {
 
 /* Second-level workflow picker (Create / Edit / Combine) under Generate. */
 .mode-toggle.sub {
-  margin-top: -4px;
   padding: 2px;
 }
 
@@ -3151,13 +3330,15 @@ button.docs-pill.docs-pill-prompts.on {
 }
 
 /* ---------- Composer: enhancer chip, agent side pickers ---------- */
-/* The prompt enhancer's button, labeled like its old sidebar header. Padded to
-   the same height as the icon buttons beside it. */
+/* The prompt enhancer's button, labeled like its old sidebar header. A pill, the
+   same height as the icon buttons beside it. */
 .btn.enhancer-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 10px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
 }
 
 .enhancer-chip .enhancer-model {
@@ -3173,7 +3354,7 @@ button.docs-pill.docs-pill-prompts.on {
 }
 
 /* Three pickers in one row on agent mode: keep the side ones narrow so the
-   textarea keeps its room. The full name is in the dropdown. */
+   toolbar stays on one line. The full name is in the dropdown. */
 .model-control.side-pick select {
   max-width: min(180px, 14vw);
 }

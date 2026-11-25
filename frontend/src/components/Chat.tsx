@@ -176,12 +176,30 @@ export default function Chat({
   retry,
 }: Props) {
   const endRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const [dragOver, setDragOver] = useState(false);
   const [zoom, setZoom] = useState<string | null>(null);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
+
+  // The composer grows as you type, which shortens this list from below. Keep the
+  // latest message in view through that — unless the user has scrolled up.
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    let height = el.clientHeight;
+    const ro = new ResizeObserver(() => {
+      const shrunk = height - el.clientHeight;
+      height = el.clientHeight;
+      // Distance from the bottom as it was before this resize.
+      const gap = el.scrollHeight - el.scrollTop - el.clientHeight - shrunk;
+      if (shrunk > 0 && gap < 24) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   // Close the expanded image on Escape.
   useEffect(() => {
@@ -194,6 +212,7 @@ export default function Chat({
   return (
     <div className="chat">
       <div
+        ref={listRef}
         className={`messages ${dragOver ? "drag" : ""}`}
         onDragOver={(e) => {
           if (disabled) return;
