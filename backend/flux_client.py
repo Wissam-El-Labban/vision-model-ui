@@ -2692,6 +2692,7 @@ def list_unets() -> list[dict]:
     instead put klein at the head while dev was the default, and the UI believed the
     list.
     """
+    _adopt_unregistered()  # a model whose settings record was lost gets it back
     out = []
     files = sorted(UNET_DIR.iterdir()) if UNET_DIR.is_dir() else []
     # models/checkpoints also holds the SDPose preprocessor, so only files a download
@@ -3608,6 +3609,54 @@ def _register(name: str, path: Path, sniffed, note, kind, choice, source, ref,
             "install that above to use it.")
 
 
+# Files `_adopt_unregistered` already tried and couldn't identify, keyed by
+# (name, mtime_ns, size), so a listing poll doesn't re-read their headers every time.
+_ADOPT_FAILED: set[tuple[str, int, int]] = set()
+
+
+def _adopt_unregistered() -> None:
+    """Re-identify downloaded models whose registry record is missing.
+
+    What a downloaded model *is* (family, roles, base bundle) is stored in settings, not
+    beside the file. If settings.json is cleared while the files stay in models/unet,
+    a klein finetune would fall back to `roles_of`'s filename guess (create only) and
+    drop out of the Text encoders panel. Reading the header again gives the same
+    answer as when it was downloaded, so the record is written back.
+
+    Nothing is moved or fetched here, because a listing call runs this. A model still
+    missing parts says so through `custom_ready`. Never raises.
+    """
+    try:
+        if not UNET_DIR.is_dir():
+            return
+        for p in UNET_DIR.iterdir():
+            name = p.name
+            if (not p.is_file() or p.suffix.lower() not in UNET_EXTS
+                    or cat._catalog_bundle(name) or settings.get_custom_model(name)):
+                continue
+            st = p.stat()
+            key = (name, st.st_mtime_ns, st.st_size)
+            if key in _ADOPT_FAILED:
+                continue
+            try:
+                sniffed, note, kind = _sniff(_file_keys(p))
+                if kind == "checkpoint":
+                    # An all-in-one file loads from models/checkpoints, not as a unet.
+                    raise ValueError("an all-in-one checkpoint in the unet folder")
+                family, base, roles = _decide(name, sniffed, note, None, lambda _m: None)
+            except Exception as e:  # unrecognised layout, a LoRA, unreadable header…
+                _ADOPT_FAILED.add(key)
+                logging.info("not adopting %s: %s", name, e)
+                continue
+            settings.set_custom_model(name, {
+                "family": family, "kind": "unet", "roles": roles, "source": None,
+                "ref": None, "base_bundle": base,
+            })
+            logging.info("re-registered %s as %s (%s)", name, family, "/".join(roles))
+    except Exception:
+        logging.exception("re-registering downloaded models failed")
+
+
 def _check_new_name(name: str) -> None:
     if cat._catalog_bundle(name):
         raise ValueError(f"{name} is one of the listed models — install it from the "
@@ -4369,6 +4418,7 @@ def _custom_encoder_targets() -> list[dict]:
     worth swapping (`kind: "t5"`). An all-in-one checkpoint carries its own encoders
     and isn't listed.
     """
+    _adopt_unregistered()
     out = []
     for name, rec in settings.custom_models().items():
         if not cat.model_path(name).is_file() or rec.get("kind") == "checkpoint":
